@@ -618,17 +618,32 @@ impl Emitter<'_, '_> {
 
     // ---- memory ---------------------------------------------------------
 
-    fn load(&mut self, kind: Load, index: u32, pc: u32, rt: u8, ea: Value) {
+    /// Emit the inline direct-TLB hit check for a `size`-byte load or store at
+    /// `ea`, switch into the fast-path block, and return `(host_address, slow_block)`.
+    fn emit_direct_tlb_fast_address(
+        &mut self,
+        ea: Value,
+        size: u32,
+        is_write: bool,
+    ) -> (Value, Block) {
         use super::direct::{DIRECT_ENTRIES, DIRECT_PAGE_SHIFT, DirectTlb};
-        let size = kind.size();
         let fast = self.b.create_block();
         let slow = self.b.create_block();
-        let merge = self.b.create_block();
-        self.b.append_block_param(merge, types::I32);
+        let (tags_offset, bases_offset) = if is_write {
+            (
+                offset_of!(DirectTlb, write_tags) as i32,
+                offset_of!(DirectTlb, write_bases) as i32,
+            )
+        } else {
+            (
+                offset_of!(DirectTlb, tags) as i32,
+                offset_of!(DirectTlb, bases) as i32,
+            )
+        };
 
-        // An access to a page in the direct-read table that fits there (see
-        // `direct_access_fits`) reads host memory; anything else calls the
-        // helper, which may fill the table.
+        // An access to a page in the direct table that fits there (see
+        // `direct_access_fits`) touches host memory directly; anything else
+        // calls the helper, which may fill the table.
         let page = self.b.ins().ushr_imm(ea, i64::from(DIRECT_PAGE_SHIFT));
         let slot = self.b.ins().band_imm(page, (DIRECT_ENTRIES - 1) as i64);
         let slot = self.b.ins().uextend(self.ptr, slot);
@@ -640,12 +655,10 @@ impl Emitter<'_, '_> {
         );
         let tag_offset = self.b.ins().ishl_imm(slot, 2);
         let tag_address = self.b.ins().iadd(tlb, tag_offset);
-        let tag = self.b.ins().load(
-            types::I32,
-            Self::flags(),
-            tag_address,
-            offset_of!(DirectTlb, tags) as i32,
-        );
+        let tag = self
+            .b
+            .ins()
+            .load(types::I32, Self::flags(), tag_address, tags_offset);
         let wanted = self.b.ins().iadd_imm(page, 1);
         let mut hit = self.b.ins().icmp(IntCC::Equal, tag, wanted);
         if size > 1 {
@@ -659,18 +672,23 @@ impl Emitter<'_, '_> {
             .ins()
             .ishl_imm(slot, i64::from(self.ptr.bytes().trailing_zeros()));
         let base_address = self.b.ins().iadd(tlb, base_offset);
-        let base = self.b.ins().load(
-            self.ptr,
-            Self::flags(),
-            base_address,
-            offset_of!(DirectTlb, bases) as i32,
-        );
+        let base = self
+            .b
+            .ins()
+            .load(self.ptr, Self::flags(), base_address, bases_offset);
         let within = self
             .b
             .ins()
             .band_imm(ea, ((1u32 << DIRECT_PAGE_SHIFT) - 1) as i64);
         let within = self.b.ins().uextend(self.ptr, within);
         let address = self.b.ins().iadd(base, within);
+        (address, slow)
+    }
+
+    fn load(&mut self, kind: Load, index: u32, pc: u32, rt: u8, ea: Value) {
+        let merge = self.b.create_block();
+        self.b.append_block_param(merge, types::I32);
+        let (address, slow) = self.emit_direct_tlb_fast_address(ea, kind.size(), false);
         // Host pointers into guest buffers need not be aligned.
         let memory = MemFlags::new().with_notrap();
         let value = match kind {
@@ -705,7 +723,6 @@ impl Emitter<'_, '_> {
     }
 
     fn store(&mut self, helper: usize, index: u32, pc: u32, ea: Value, value: Value) {
-        use super::direct::{DIRECT_ENTRIES, DIRECT_PAGE_SHIFT, DirectTlb};
         let size: u32 = if helper == helper!(stb) {
             1
         } else if helper == helper!(sth) {
@@ -714,55 +731,8 @@ impl Emitter<'_, '_> {
             assert_eq!(helper, helper!(stw), "store helper without a direct form");
             4
         };
-        let fast = self.b.create_block();
-        let slow = self.b.create_block();
         let done = self.b.create_block();
-
-        // As for loads: a store to a page in the direct-write table that fits
-        // there writes host memory; anything else calls the helper, which may
-        // fill the table.
-        let page = self.b.ins().ushr_imm(ea, i64::from(DIRECT_PAGE_SHIFT));
-        let slot = self.b.ins().band_imm(page, (DIRECT_ENTRIES - 1) as i64);
-        let slot = self.b.ins().uextend(self.ptr, slot);
-        let tlb = self.b.ins().load(
-            self.ptr,
-            Self::flags(),
-            self.ctx,
-            offset_of!(super::JitCtx, tlb) as i32,
-        );
-        let tag_offset = self.b.ins().ishl_imm(slot, 2);
-        let tag_address = self.b.ins().iadd(tlb, tag_offset);
-        let tag = self.b.ins().load(
-            types::I32,
-            Self::flags(),
-            tag_address,
-            offset_of!(DirectTlb, write_tags) as i32,
-        );
-        let wanted = self.b.ins().iadd_imm(page, 1);
-        let mut hit = self.b.ins().icmp(IntCC::Equal, tag, wanted);
-        if size > 1 {
-            hit = self.direct_access_fits(ea, size, hit);
-        }
-        self.b.ins().brif(hit, fast, &[], slow, &[]);
-
-        self.b.switch_to_block(fast);
-        let base_offset = self
-            .b
-            .ins()
-            .ishl_imm(slot, i64::from(self.ptr.bytes().trailing_zeros()));
-        let base_address = self.b.ins().iadd(tlb, base_offset);
-        let base = self.b.ins().load(
-            self.ptr,
-            Self::flags(),
-            base_address,
-            offset_of!(DirectTlb, write_bases) as i32,
-        );
-        let within = self
-            .b
-            .ins()
-            .band_imm(ea, ((1u32 << DIRECT_PAGE_SHIFT) - 1) as i64);
-        let within = self.b.ins().uextend(self.ptr, within);
-        let address = self.b.ins().iadd(base, within);
+        let (address, slow) = self.emit_direct_tlb_fast_address(ea, size, true);
         // Host pointers into guest buffers need not be aligned.
         let memory = MemFlags::new().with_notrap();
         match size {
@@ -852,120 +822,6 @@ impl Emitter<'_, '_> {
         let Ok(instr) = decode(word) else {
             return false;
         };
-        // Instructions whose interpreter implementation can fault, trap or
-        // report an invalid form are filtered out before any code is emitted.
-        let supported = match instr {
-            PpcInstr::Cmp { l, .. }
-            | PpcInstr::Cmpl { l, .. }
-            | PpcInstr::Cmpi { l, .. }
-            | PpcInstr::Cmpli { l, .. } => !l,
-            PpcInstr::Add { oe, .. }
-            | PpcInstr::Addc { oe, .. }
-            | PpcInstr::Adde { oe, .. }
-            | PpcInstr::Subf { oe, .. }
-            | PpcInstr::Neg { oe, .. }
-            | PpcInstr::Mullw { oe, .. } => !oe,
-            PpcInstr::Divw { oe, .. } => !oe,
-            PpcInstr::Mfspr { spr, .. } | PpcInstr::Mtspr { spr, .. } => {
-                matches!(spr, 1 | 8 | 9)
-            }
-            PpcInstr::Bcctr { bo, .. } => bo & BO_IGNORE_CTR != 0,
-            PpcInstr::Lmw { rt, ra, .. } => ra < rt,
-            PpcInstr::Lbzu { rt, ra, .. }
-            | PpcInstr::Lhzu { rt, ra, .. }
-            | PpcInstr::Lhau { rt, ra, .. }
-            | PpcInstr::Lwzu { rt, ra, .. }
-            | PpcInstr::Lbzux { rt, ra, .. }
-            | PpcInstr::Lhzux { rt, ra, .. }
-            | PpcInstr::Lhaux { rt, ra, .. }
-            | PpcInstr::Lwzux { rt, ra, .. } => ra != 0 && ra != rt,
-            PpcInstr::Stwu { ra, .. }
-            | PpcInstr::Stbu { ra, .. }
-            | PpcInstr::Sthu { ra, .. }
-            | PpcInstr::Stwux { ra, .. }
-            | PpcInstr::Stbux { ra, .. }
-            | PpcInstr::Sthux { ra, .. }
-            | PpcInstr::Lfsu { ra, .. }
-            | PpcInstr::Lfdu { ra, .. }
-            | PpcInstr::Stfsu { ra, .. }
-            | PpcInstr::Stfdu { ra, .. }
-            | PpcInstr::Lfsux { ra, .. }
-            | PpcInstr::Lfdux { ra, .. }
-            | PpcInstr::Stfsux { ra, .. }
-            | PpcInstr::Stfdux { ra, .. } => ra != 0,
-            PpcInstr::Lhax { .. }
-            | PpcInstr::Fadds { .. }
-            | PpcInstr::Fsubs { .. }
-            | PpcInstr::Fmuls { .. }
-            | PpcInstr::Fdivs { .. }
-            | PpcInstr::Fctiwz { .. }
-            | PpcInstr::Fdiv { .. }
-            | PpcInstr::Fcmpo { .. }
-            | PpcInstr::Lfs { .. }
-            | PpcInstr::Lfd { .. }
-            | PpcInstr::Stfs { .. }
-            | PpcInstr::Stfd { .. }
-            | PpcInstr::Lfsx { .. }
-            | PpcInstr::Lfdx { .. }
-            | PpcInstr::Stfsx { .. }
-            | PpcInstr::Stfdx { .. } => true,
-            PpcInstr::Addi { .. }
-            | PpcInstr::Addis { .. }
-            | PpcInstr::Ori { .. }
-            | PpcInstr::Oris { .. }
-            | PpcInstr::Xori { .. }
-            | PpcInstr::Xoris { .. }
-            | PpcInstr::AndiDot { .. }
-            | PpcInstr::AndisDot { .. }
-            | PpcInstr::Mulli { .. }
-            | PpcInstr::Addic { .. }
-            | PpcInstr::AddicDot { .. }
-            | PpcInstr::Subfic { .. }
-            | PpcInstr::And { .. }
-            | PpcInstr::Or { .. }
-            | PpcInstr::Xor { .. }
-            | PpcInstr::Nor { .. }
-            | PpcInstr::Nand { .. }
-            | PpcInstr::Andc { .. }
-            | PpcInstr::Orc { .. }
-            | PpcInstr::Eqv { .. }
-            | PpcInstr::Slw { .. }
-            | PpcInstr::Srw { .. }
-            | PpcInstr::Srawi { .. }
-            | PpcInstr::Sraw { .. }
-            | PpcInstr::Rlwinm { .. }
-            | PpcInstr::Rlwimi { .. }
-            | PpcInstr::Rlwnm { .. }
-            | PpcInstr::Extsb { .. }
-            | PpcInstr::Extsh { .. }
-            | PpcInstr::Cntlzw { .. }
-            | PpcInstr::B { .. }
-            | PpcInstr::Bc { .. }
-            | PpcInstr::Bclr { .. }
-            | PpcInstr::Lwz { .. }
-            | PpcInstr::Lbz { .. }
-            | PpcInstr::Lhz { .. }
-            | PpcInstr::Lha { .. }
-            | PpcInstr::Stw { .. }
-            | PpcInstr::Stmw { .. }
-            | PpcInstr::Stb { .. }
-            | PpcInstr::Sth { .. }
-            | PpcInstr::Lwzx { .. }
-            | PpcInstr::Lbzx { .. }
-            | PpcInstr::Lhzx { .. }
-            | PpcInstr::Stwx { .. }
-            | PpcInstr::Stbx { .. }
-            | PpcInstr::Sthx { .. } => true,
-            _ => false,
-        };
-        if !supported {
-            return false;
-        }
-        self.lower(index, pc, instr);
-        true
-    }
-
-    fn lower(&mut self, index: u32, pc: u32, instr: PpcInstr) {
         let is_branch = matches!(
             instr,
             PpcInstr::B { .. }
@@ -973,6 +829,9 @@ impl Emitter<'_, '_> {
                 | PpcInstr::Bclr { .. }
                 | PpcInstr::Bcctr { .. }
         );
+        // Instructions whose interpreter implementation can trap, surface an
+        // unsupported SPR/OE/64-bit form, or report an invalid form return
+        // `false` before emitting any IR so they go through the catch-all helper.
         match instr {
             PpcInstr::Fctiwz { frt: dest, frb, rc } => {
                 self.double_op(index, pc, dest, 0, frb, 0, rc);
@@ -1096,13 +955,14 @@ impl Emitter<'_, '_> {
                 self.set(rt, value);
                 self.set_ca(carry);
             }
-            PpcInstr::Add { rt, ra, rb, rc, .. } => {
+            PpcInstr::Add { rt, ra, rb, oe: false, rc } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let value = self.b.ins().iadd(a, b);
                 self.set(rt, value);
                 self.record(rc, value);
             }
-            PpcInstr::Addc { rt, ra, rb, rc, .. } | PpcInstr::Adde { rt, ra, rb, rc, .. } => {
+            PpcInstr::Addc { rt, ra, rb, oe: false, rc }
+            | PpcInstr::Adde { rt, ra, rb, oe: false, rc } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let sum = self.b.ins().iadd(a, b);
                 let carry1 = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, a);
@@ -1120,25 +980,25 @@ impl Emitter<'_, '_> {
                 self.set_ca(carry);
                 self.record(rc, value);
             }
-            PpcInstr::Subf { rt, ra, rb, rc, .. } => {
+            PpcInstr::Subf { rt, ra, rb, oe: false, rc } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let value = self.b.ins().isub(b, a);
                 self.set(rt, value);
                 self.record(rc, value);
             }
-            PpcInstr::Neg { rt, ra, rc, .. } => {
+            PpcInstr::Neg { rt, ra, oe: false, rc } => {
                 let a = self.get(ra);
                 let value = self.b.ins().ineg(a);
                 self.set(rt, value);
                 self.record(rc, value);
             }
-            PpcInstr::Mullw { rt, ra, rb, rc, .. } => {
+            PpcInstr::Mullw { rt, ra, rb, oe: false, rc } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let value = self.b.ins().imul(a, b);
                 self.set(rt, value);
                 self.record(rc, value);
             }
-            PpcInstr::Divw { rt, ra, rb, rc, .. } => {
+            PpcInstr::Divw { rt, ra, rb, oe: false, rc } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let zero_divisor = self.b.ins().icmp_imm(IntCC::Equal, b, 0);
                 let min = self.b.ins().icmp_imm(IntCC::Equal, a, i64::from(i32::MIN));
@@ -1298,7 +1158,7 @@ impl Emitter<'_, '_> {
                 self.set(ra, value);
                 self.record(rc, value);
             }
-            PpcInstr::Cmp { bf, ra, rb, .. } | PpcInstr::Cmpl { bf, ra, rb, .. } => {
+            PpcInstr::Cmp { bf, l: false, ra, rb } | PpcInstr::Cmpl { bf, l: false, ra, rb } => {
                 let (signed_lt, signed_gt) = if matches!(instr, PpcInstr::Cmp { .. }) {
                     (IntCC::SignedLessThan, IntCC::SignedGreaterThan)
                 } else {
@@ -1310,7 +1170,7 @@ impl Emitter<'_, '_> {
                 let nibble = self.compare_nibble(lt, gt);
                 self.set_cr_field(bf, nibble);
             }
-            PpcInstr::Cmpi { bf, ra, si, .. } => {
+            PpcInstr::Cmpi { bf, l: false, ra, si } => {
                 let a = self.get(ra);
                 let lt = self
                     .b
@@ -1323,7 +1183,7 @@ impl Emitter<'_, '_> {
                 let nibble = self.compare_nibble(lt, gt);
                 self.set_cr_field(bf, nibble);
             }
-            PpcInstr::Cmpli { bf, ra, ui, .. } => {
+            PpcInstr::Cmpli { bf, l: false, ra, ui } => {
                 let a = self.get(ra);
                 let lt = self
                     .b
@@ -1337,12 +1197,18 @@ impl Emitter<'_, '_> {
                 self.set_cr_field(bf, nibble);
             }
             PpcInstr::Mfspr { rt, spr } => {
-                let value = self.sp(Self::spr(spr));
+                let Some(special) = Self::spr(spr) else {
+                    return false;
+                };
+                let value = self.sp(special);
                 self.set(rt, value);
             }
             PpcInstr::Mtspr { spr, rs } => {
+                let Some(special) = Self::spr(spr) else {
+                    return false;
+                };
                 let value = self.get(rs);
-                self.set_sp(Self::spr(spr), value);
+                self.set_sp(special, value);
             }
             PpcInstr::B {
                 displacement,
@@ -1379,7 +1245,7 @@ impl Emitter<'_, '_> {
                 let target = self.b.ins().band_imm(lr, !3);
                 self.finish_branch(pc, taken, target, lk);
             }
-            PpcInstr::Bcctr { bo, bi, lk } => {
+            PpcInstr::Bcctr { bo, bi, lk } if bo & BO_IGNORE_CTR != 0 => {
                 let taken = self.branch_taken(bo, bi);
                 let ctr = self.sp(Special::Ctr);
                 let target = self.b.ins().band_imm(ctr, !3);
@@ -1389,7 +1255,7 @@ impl Emitter<'_, '_> {
                 let ea = self.d_ea(ra, d);
                 self.load(Load::Word, index, pc, rt, ea);
             }
-            PpcInstr::Lmw { rt, ra, d } => {
+            PpcInstr::Lmw { rt, ra, d } if ra < rt => {
                 let base = self.d_ea(ra, d);
                 for reg in rt..=31 {
                     let ea = self.b.ins().iadd_imm(base, i64::from(reg - rt) * 4);
@@ -1452,13 +1318,6 @@ impl Emitter<'_, '_> {
                 let (ea, value) = (self.x_ea(ra, rb), self.get(rs));
                 self.store(helper!(sth), index, pc, ea, value);
             }
-            PpcInstr::Stwu { rs, ra, d } => {
-                let ea = self.d_ea(ra, d);
-                let value = self.get(rs);
-                self.store(helper!(stw), index, pc, ea, value);
-                // RA is updated only once the store has succeeded.
-                self.set(ra, ea);
-            }
             PpcInstr::Lhax { rt, ra, rb } => {
                 let ea = self.x_ea(ra, rb);
                 self.load(Load::HalfAlgebraic, index, pc, rt, ea);
@@ -1467,7 +1326,9 @@ impl Emitter<'_, '_> {
             PpcInstr::Lbzu { rt, ra, d }
             | PpcInstr::Lhzu { rt, ra, d }
             | PpcInstr::Lhau { rt, ra, d }
-            | PpcInstr::Lwzu { rt, ra, d } => {
+            | PpcInstr::Lwzu { rt, ra, d }
+                if ra != 0 && ra != rt =>
+            {
                 let ea = self.d_ea(ra, d);
                 let function = match instr {
                     PpcInstr::Lbzu { .. } => Load::Byte,
@@ -1481,7 +1342,9 @@ impl Emitter<'_, '_> {
             PpcInstr::Lbzux { rt, ra, rb }
             | PpcInstr::Lhzux { rt, ra, rb }
             | PpcInstr::Lhaux { rt, ra, rb }
-            | PpcInstr::Lwzux { rt, ra, rb } => {
+            | PpcInstr::Lwzux { rt, ra, rb }
+                if ra != 0 && ra != rt =>
+            {
                 let ea = self.x_ea(ra, rb);
                 let function = match instr {
                     PpcInstr::Lbzux { .. } => Load::Byte,
@@ -1492,20 +1355,27 @@ impl Emitter<'_, '_> {
                 self.load(function, index, pc, rt, ea);
                 self.set(ra, ea);
             }
-            PpcInstr::Stbu { rs, ra, d } | PpcInstr::Sthu { rs, ra, d } => {
+            PpcInstr::Stbu { rs, ra, d }
+            | PpcInstr::Sthu { rs, ra, d }
+            | PpcInstr::Stwu { rs, ra, d }
+                if ra != 0 =>
+            {
                 let ea = self.d_ea(ra, d);
                 let value = self.get(rs);
-                let function = if matches!(instr, PpcInstr::Stbu { .. }) {
-                    helper!(stb)
-                } else {
-                    helper!(sth)
+                let function = match instr {
+                    PpcInstr::Stbu { .. } => helper!(stb),
+                    PpcInstr::Sthu { .. } => helper!(sth),
+                    _ => helper!(stw),
                 };
                 self.store(function, index, pc, ea, value);
+                // RA is updated only once the store has succeeded.
                 self.set(ra, ea);
             }
             PpcInstr::Stbux { rs, ra, rb }
             | PpcInstr::Sthux { rs, ra, rb }
-            | PpcInstr::Stwux { rs, ra, rb } => {
+            | PpcInstr::Stwux { rs, ra, rb }
+                if ra != 0 =>
+            {
                 let ea = self.x_ea(ra, rb);
                 let value = self.get(rs);
                 let function = match instr {
@@ -1534,7 +1404,9 @@ impl Emitter<'_, '_> {
             PpcInstr::Lfsu { frt: fr, ra, d }
             | PpcInstr::Lfdu { frt: fr, ra, d }
             | PpcInstr::Stfsu { frs: fr, ra, d }
-            | PpcInstr::Stfdu { frs: fr, ra, d } => {
+            | PpcInstr::Stfdu { frs: fr, ra, d }
+                if ra != 0 =>
+            {
                 let ea = self.d_ea(ra, d);
                 self.fp_access(Self::fp_helper(instr), index, pc, fr, ea);
                 self.set(ra, ea);
@@ -1542,12 +1414,14 @@ impl Emitter<'_, '_> {
             PpcInstr::Lfsux { frt: fr, ra, rb }
             | PpcInstr::Lfdux { frt: fr, ra, rb }
             | PpcInstr::Stfsux { frs: fr, ra, rb }
-            | PpcInstr::Stfdux { frs: fr, ra, rb } => {
+            | PpcInstr::Stfdux { frs: fr, ra, rb }
+                if ra != 0 =>
+            {
                 let ea = self.x_ea(ra, rb);
                 self.fp_access(Self::fp_helper(instr), index, pc, fr, ea);
                 self.set(ra, ea);
             }
-            _ => unreachable!("filtered by `inline`"),
+            _ => return false,
         }
         self.pending_cycles += 1;
         if is_branch {
@@ -1555,14 +1429,15 @@ impl Emitter<'_, '_> {
         } else {
             self.pc_in_sync = false;
         }
+        true
     }
 
-    fn spr(spr: u16) -> Special {
+    fn spr(spr: u16) -> Option<Special> {
         match spr {
-            1 => Special::Xer,
-            8 => Special::Lr,
-            9 => Special::Ctr,
-            _ => unreachable!("filtered by `inline`"),
+            1 => Some(Special::Xer),
+            8 => Some(Special::Lr),
+            9 => Some(Special::Ctr),
+            _ => None,
         }
     }
 
