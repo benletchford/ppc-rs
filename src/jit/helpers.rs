@@ -106,19 +106,7 @@ pub(super) extern "C" fn double_op(ctx: *mut JitCtx, fields: u32, pc: u32) -> u6
                 );
             }
             _ => {
-                // The block runner uses its unobserved comparison path.
-                let (a, b) = (f64::from_bits(a), f64::from_bits(b));
-                let nibble = if a.is_nan() || b.is_nan() {
-                    1
-                } else if a < b {
-                    8
-                } else if a > b {
-                    4
-                } else {
-                    2
-                };
-                cpu.set_cr_field(dest, nibble);
-                cpu.set_fpscr_compare_result(nibble);
+                cpu.execute_fp_compare(dest, a, b, true);
             }
         }
         0
@@ -146,19 +134,7 @@ pub(super) extern "C" fn single_binary(ctx: *mut JitCtx, fields: u32, pc: u32) -
             _ => FpBinaryOperation::Divide,
         };
         let rc = fields & FP_RECORD_BIT != 0;
-        if matches!(operation, FpBinaryOperation::Divide) {
-            cpu.execute_single_binary(frt, a, b, operation, rc);
-        } else {
-            // Match the unobserved execution path used by the block runner.
-            let (a, b) = (f64::from_bits(a), f64::from_bits(b));
-            let result = match operation {
-                FpBinaryOperation::Add => a + b,
-                FpBinaryOperation::Subtract => a - b,
-                FpBinaryOperation::Multiply => a * b,
-                _ => unreachable!(),
-            } as f32;
-            cpu.finish_fp_single_result(frt, f64::from(result).to_bits(), rc);
-        }
+        cpu.execute_single_binary(frt, a, b, operation, rc);
         0
     })
 }
@@ -196,10 +172,7 @@ pub(super) extern "C" fn step(ctx: *mut JitCtx, word: u32, pc: u32) -> u64 {
         // SAFETY: generated code passes the context it was invoked with.
         let (cpu, mem) = unsafe { (&mut *ctx.cpu, &mut *ctx.mem) };
         cpu.pc = pc;
-        let result = cpu
-            .step_fast_unobserved(mem, word)
-            .unwrap_or_else(|| cpu.step(mem, word));
-        match result {
+        match cpu.step(mem, word) {
             PpcStepResult::Stepped => 0,
             other => stop(ctx, pc, other),
         }

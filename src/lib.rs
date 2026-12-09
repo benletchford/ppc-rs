@@ -150,7 +150,7 @@ struct PpcBasicBlockCacheEntry {
     /// `PpcMemory::code_epoch` under which `memory_token` last matched (`0`: unknown).
     epoch: u64,
     words: [u32; PPC_BASIC_BLOCK_MAX_INSTRUCTIONS],
-    decoded: [Option<PpcDecodedInstruction>; PPC_BASIC_BLOCK_MAX_INSTRUCTIONS],
+    decoded: [PpcDecodedInstruction; PPC_BASIC_BLOCK_MAX_INSTRUCTIONS],
     word_copy: Option<PpcCachedWordCopy>,
     len: u8,
 }
@@ -551,7 +551,7 @@ pub struct PpcCpu {
     // loader result remain small enough to pass through debug stack frames.
     decode_cache: Box<[PpcDecodeCacheEntry]>,
 
-    basic_block_cache: Box<[Option<PpcBasicBlockCacheEntry>]>,
+    basic_block_cache: Vec<Option<PpcBasicBlockCacheEntry>>,
 
     cfm_stub_cache: Box<[PpcCfmStubCacheEntry]>,
 
@@ -648,7 +648,7 @@ impl PpcCpu {
             time_base: 0,
             import_call_stack: Vec::new(),
             decode_cache: vec![None; PPC_DECODE_CACHE_MAX_ENTRIES].into_boxed_slice(),
-            basic_block_cache: vec![None; PPC_BASIC_BLOCK_CACHE_MAX_ENTRIES].into_boxed_slice(),
+            basic_block_cache: vec![None; PPC_BASIC_BLOCK_CACHE_MAX_ENTRIES],
             cfm_stub_cache: vec![PpcCfmStubCacheEntry::default(); PPC_CFM_STUB_CACHE_MAX_ENTRIES]
                 .into_boxed_slice(),
             #[cfg(all(feature = "jit", not(target_family = "wasm")))]
@@ -1087,1447 +1087,6 @@ impl PpcCpu {
             // indexed integer/FP family at primary opcode 31.
             31..=55
         )
-    }
-
-    fn sign_extend_u32(value: u32, bits: u8) -> u32 {
-        debug_assert!((1..=32).contains(&bits));
-        let shift = 32 - u32::from(bits);
-        (((value << shift) as i32) >> shift) as u32
-    }
-
-    fn step_fast_unobserved<M: PpcMemory + ?Sized>(
-        &mut self,
-        mem: &mut M,
-        instr_word: u32,
-    ) -> Option<PpcStepResult> {
-        let result = self.step_fast_unobserved_inner(mem, instr_word);
-        if matches!(result, Some(PpcStepResult::Stepped)) {
-            self.time_base = self.time_base.wrapping_add(1);
-        }
-        result
-    }
-
-    fn step_fast_unobserved_inner<M: PpcMemory + ?Sized>(
-        &mut self,
-        mem: &mut M,
-        instr_word: u32,
-    ) -> Option<PpcStepResult> {
-        match instr_word {
-            // Canonical `nop` (`ori r0,r0,0`) and `blr` are both
-            // extremely common in CFM-heavy Mac PPC code. Handle the
-            // exact encodings before the broader primary/XO dispatch.
-            0x6000_0000 => {
-                self.pc = self.pc.wrapping_add(4);
-                return Some(PpcStepResult::Stepped);
-            }
-            0x4E80_0020 => {
-                self.pc = self.lr & !0x3;
-                return Some(PpcStepResult::Stepped);
-            }
-            _ => {}
-        }
-
-        let primary = (instr_word >> 26) & 0x3f;
-        match primary {
-            7 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let si = instr_word as u16 as i16;
-                let lhs = self.gpr[ra] as i32;
-                self.gpr[rt] = lhs.wrapping_mul(i32::from(si)) as u32;
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            8 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let si = instr_word as u16 as i16;
-                let (result, ca) = Self::add_with_carry(!self.gpr[ra], i32::from(si) as u32, true);
-                self.gpr[rt] = result;
-                self.set_xer_ca(ca);
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            10 => {
-                let bf = ((instr_word >> 23) & 0x7) as u8;
-                let l = ((instr_word >> 21) & 0x1) != 0;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let ui = instr_word as u16;
-                if l {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                self.set_cr_compare(bf, self.gpr[ra].cmp(&u32::from(ui)));
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            11 => {
-                let bf = ((instr_word >> 23) & 0x7) as u8;
-                let l = ((instr_word >> 21) & 0x1) != 0;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let si = instr_word as u16 as i16;
-                if l {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                self.set_cr_compare(bf, (self.gpr[ra] as i32).cmp(&i32::from(si)));
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            12 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let si = instr_word as u16 as i16;
-                let (result, ca) = Self::add_with_carry(self.gpr[ra], i32::from(si) as u32, false);
-                self.gpr[rt] = result;
-                self.set_xer_ca(ca);
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            13 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let si = instr_word as u16 as i16;
-                let (result, ca) = Self::add_with_carry(self.gpr[ra], i32::from(si) as u32, false);
-                self.gpr[rt] = result;
-                self.set_xer_ca(ca);
-                self.update_cr0_from_signed(result);
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            14 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let si = instr_word as u16 as i16;
-                let lhs = if ra == 0 { 0 } else { self.gpr[ra] };
-                self.gpr[rt] = lhs.wrapping_add(i32::from(si) as u32);
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            15 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let si = instr_word as u16 as i16;
-                let lhs = if ra == 0 { 0 } else { self.gpr[ra] };
-                self.gpr[rt] = lhs.wrapping_add((i32::from(si) as u32) << 16);
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            16 => {
-                let bo = ((instr_word >> 21) & 0x1f) as u8;
-                let bi = ((instr_word >> 16) & 0x1f) as u8;
-                let displacement = Self::sign_extend_u32(instr_word & 0xfffc, 16);
-                let aa = (instr_word & 0x2) != 0;
-                let lk = (instr_word & 0x1) != 0;
-                let take = self.evaluate_branch_condition(bo, bi);
-                let next_after = self.pc.wrapping_add(4);
-                if take {
-                    let target = if aa {
-                        displacement
-                    } else {
-                        self.pc.wrapping_add(displacement)
-                    };
-                    if lk {
-                        self.lr = next_after;
-                    }
-                    self.pc = target;
-                } else {
-                    if lk {
-                        self.lr = next_after;
-                    }
-                    self.pc = next_after;
-                }
-                Some(PpcStepResult::Stepped)
-            }
-            18 => {
-                let displacement = Self::sign_extend_u32(instr_word & 0x03ff_fffc, 26);
-                let aa = (instr_word & 0x2) != 0;
-                let lk = (instr_word & 0x1) != 0;
-                let next_after = self.pc.wrapping_add(4);
-                let target = if aa {
-                    displacement
-                } else {
-                    self.pc.wrapping_add(displacement)
-                };
-                if lk {
-                    self.lr = next_after;
-                }
-                self.pc = target;
-                Some(PpcStepResult::Stepped)
-            }
-            19 if ((instr_word >> 1) & 0x3ff) == 16 => {
-                let bo = ((instr_word >> 21) & 0x1f) as u8;
-                let bi = ((instr_word >> 16) & 0x1f) as u8;
-                let lk = (instr_word & 0x1) != 0;
-                let take = self.evaluate_branch_condition(bo, bi);
-                let next_after = self.pc.wrapping_add(4);
-                if take {
-                    let target = self.lr & !0x3;
-                    if lk {
-                        self.lr = next_after;
-                    }
-                    self.pc = target;
-                } else {
-                    if lk {
-                        self.lr = next_after;
-                    }
-                    self.pc = next_after;
-                }
-                Some(PpcStepResult::Stepped)
-            }
-            19 if ((instr_word >> 1) & 0x3ff) == 528 => {
-                let bo = ((instr_word >> 21) & 0x1f) as u8;
-                let bi = ((instr_word >> 16) & 0x1f) as u8;
-                let lk = (instr_word & 0x1) != 0;
-                if (bo & 0x04) == 0 {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let take = self.evaluate_branch_condition(bo, bi);
-                let next_after = self.pc.wrapping_add(4);
-                if take {
-                    let target = self.ctr & !0x3;
-                    if lk {
-                        self.lr = next_after;
-                    }
-                    self.pc = target;
-                } else {
-                    if lk {
-                        self.lr = next_after;
-                    }
-                    self.pc = next_after;
-                }
-                Some(PpcStepResult::Stepped)
-            }
-            20 | 21 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let sh = ((instr_word >> 11) & 0x1f) as u8;
-                let mb = ((instr_word >> 6) & 0x1f) as u8;
-                let me = ((instr_word >> 1) & 0x1f) as u8;
-                let rc = (instr_word & 0x1) != 0;
-                let mask = Self::mask32(mb, me);
-                let rotated = self.gpr[rs].rotate_left(u32::from(sh));
-                let result = if primary == 20 {
-                    (rotated & mask) | (self.gpr[ra] & !mask)
-                } else {
-                    rotated & mask
-                };
-                self.gpr[ra] = result;
-                if rc {
-                    self.update_cr0_from_signed(result);
-                }
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            23 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let rb = ((instr_word >> 11) & 0x1f) as usize;
-                let mb = ((instr_word >> 6) & 0x1f) as u8;
-                let me = ((instr_word >> 1) & 0x1f) as u8;
-                let rc = (instr_word & 0x1) != 0;
-                let n = self.gpr[rb] & 0x1f;
-                let rotated = self.gpr[rs].rotate_left(n);
-                let mask = Self::mask32(mb, me);
-                let result = rotated & mask;
-                self.gpr[ra] = result;
-                if rc {
-                    self.update_cr0_from_signed(result);
-                }
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            24..=27 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let ui = instr_word as u16;
-                let imm = if primary == 25 || primary == 27 {
-                    u32::from(ui) << 16
-                } else {
-                    u32::from(ui)
-                };
-                self.gpr[ra] = if primary == 26 || primary == 27 {
-                    self.gpr[rs] ^ imm
-                } else {
-                    self.gpr[rs] | imm
-                };
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            28 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let ui = instr_word as u16;
-                let result = self.gpr[rs] & u32::from(ui);
-                self.gpr[ra] = result;
-                self.update_cr0_from_signed(result);
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            29 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let ui = instr_word as u16;
-                let result = self.gpr[rs] & (u32::from(ui) << 16);
-                self.gpr[ra] = result;
-                self.update_cr0_from_signed(result);
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            31 => {
-                let xo = (instr_word >> 1) & 0x3ff;
-                let rs_or_rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let rb = ((instr_word >> 11) & 0x1f) as usize;
-                let rc = (instr_word & 0x1) != 0;
-                match xo {
-                    0 => {
-                        let bf = ((instr_word >> 23) & 0x7) as u8;
-                        let l = ((instr_word >> 21) & 0x1) != 0;
-                        if l {
-                            return Some(Self::illegal_instruction_result(
-                                instr_word,
-                                PpcIllegalInstructionReason::InvalidForm,
-                            ));
-                        }
-                        self.set_cr_compare(bf, (self.gpr[ra] as i32).cmp(&(self.gpr[rb] as i32)));
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 => {
-                        let lhs = self.gpr[rs_or_rt];
-                        let rhs = self.gpr[rb];
-                        let result = match xo {
-                            28 => lhs & rhs,
-                            60 => lhs & !rhs,
-                            124 => !(lhs | rhs),
-                            284 => !(lhs ^ rhs),
-                            316 => lhs ^ rhs,
-                            412 => lhs | !rhs,
-                            444 => lhs | rhs,
-                            476 => !(lhs & rhs),
-                            _ => unreachable!(),
-                        };
-                        self.gpr[ra] = result;
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    24 => {
-                        let n = self.gpr[rb] & 0x3f;
-                        let result = if n >= 32 { 0 } else { self.gpr[rs_or_rt] << n };
-                        self.gpr[ra] = result;
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    26 => {
-                        let result = self.gpr[rs_or_rt].leading_zeros();
-                        self.gpr[ra] = result;
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    536 => {
-                        let n = self.gpr[rb] & 0x3f;
-                        let result = if n >= 32 { 0 } else { self.gpr[rs_or_rt] >> n };
-                        self.gpr[ra] = result;
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    824 => {
-                        let sh = rb as u32;
-                        let signed = self.gpr[rs_or_rt] as i32;
-                        let (result, ca) = if sh == 0 {
-                            (signed as u32, false)
-                        } else {
-                            let bits_lost = self.gpr[rs_or_rt] & ((1u32 << sh) - 1);
-                            let ca = signed < 0 && bits_lost != 0;
-                            ((signed >> sh) as u32, ca)
-                        };
-                        self.gpr[ra] = result;
-                        self.set_xer_ca(ca);
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    922 => {
-                        let result = (self.gpr[rs_or_rt] as i16) as i32 as u32;
-                        self.gpr[ra] = result;
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    954 => {
-                        let result = (self.gpr[rs_or_rt] as i8) as i32 as u32;
-                        self.gpr[ra] = result;
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    40 | 552 => {
-                        let overflow = Self::signed_sub_overflow(self.gpr[rb], self.gpr[ra], false);
-                        let result = self.gpr[rb].wrapping_sub(self.gpr[ra]);
-                        self.gpr[rs_or_rt] = result;
-                        if xo == 552 {
-                            self.set_xer_ov_so(overflow);
-                        }
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    8 | 520 => {
-                        let overflow = Self::signed_sub_overflow(self.gpr[rb], self.gpr[ra], false);
-                        let (result, ca) = Self::add_with_carry(!self.gpr[ra], self.gpr[rb], true);
-                        self.gpr[rs_or_rt] = result;
-                        self.set_xer_ca(ca);
-                        if xo == 520 {
-                            self.set_xer_ov_so(overflow);
-                        }
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    10 | 522 => {
-                        let overflow = Self::signed_add_overflow(self.gpr[ra], self.gpr[rb], false);
-                        let (result, ca) = Self::add_with_carry(self.gpr[ra], self.gpr[rb], false);
-                        self.gpr[rs_or_rt] = result;
-                        self.set_xer_ca(ca);
-                        if xo == 522 {
-                            self.set_xer_ov_so(overflow);
-                        }
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    104 | 616 => {
-                        let overflow = self.gpr[ra] == 0x8000_0000;
-                        let result = (!self.gpr[ra]).wrapping_add(1);
-                        self.gpr[rs_or_rt] = result;
-                        if xo == 616 {
-                            self.set_xer_ov_so(overflow);
-                        }
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    235 | 747 => {
-                        let lhs = self.gpr[ra] as i32;
-                        let rhs = self.gpr[rb] as i32;
-                        let product = i64::from(lhs) * i64::from(rhs);
-                        let overflow =
-                            product < i64::from(i32::MIN) || product > i64::from(i32::MAX);
-                        let result = product as u32;
-                        self.gpr[rs_or_rt] = result;
-                        if xo == 747 {
-                            self.set_xer_ov_so(overflow);
-                        }
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    23 => {
-                        let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                        let addr = base.wrapping_add(self.gpr[rb]);
-                        if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                            return Some(PpcStepResult::Exception(PpcException::Alignment {
-                                addr,
-                                size: 4,
-                                access: PpcMemoryAccess::Load,
-                            }));
-                        }
-                        match mem.read_u32_be(addr) {
-                            Some(value) => {
-                                self.gpr[rs_or_rt] = value;
-                                self.pc = self.pc.wrapping_add(4);
-                                Some(PpcStepResult::Stepped)
-                            }
-                            None => Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: false,
-                            }),
-                        }
-                    }
-                    87 => {
-                        let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                        let addr = base.wrapping_add(self.gpr[rb]);
-                        match mem.read_u8(addr) {
-                            Some(value) => {
-                                self.gpr[rs_or_rt] = u32::from(value);
-                                self.pc = self.pc.wrapping_add(4);
-                                Some(PpcStepResult::Stepped)
-                            }
-                            None => Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: false,
-                            }),
-                        }
-                    }
-                    32 => {
-                        let bf = ((instr_word >> 23) & 0x7) as u8;
-                        let l = ((instr_word >> 21) & 0x1) != 0;
-                        if l {
-                            return Some(Self::illegal_instruction_result(
-                                instr_word,
-                                PpcIllegalInstructionReason::InvalidForm,
-                            ));
-                        }
-                        self.set_cr_compare(bf, self.gpr[ra].cmp(&self.gpr[rb]));
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    55 => {
-                        if ra == 0 || ra == rs_or_rt {
-                            return Some(Self::illegal_instruction_result(
-                                instr_word,
-                                PpcIllegalInstructionReason::InvalidForm,
-                            ));
-                        }
-                        let addr = self.gpr[ra].wrapping_add(self.gpr[rb]);
-                        if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                            return Some(PpcStepResult::Exception(PpcException::Alignment {
-                                addr,
-                                size: 4,
-                                access: PpcMemoryAccess::Load,
-                            }));
-                        }
-                        match mem.read_u32_be(addr) {
-                            Some(value) => {
-                                self.gpr[rs_or_rt] = value;
-                                self.gpr[ra] = addr;
-                                self.pc = self.pc.wrapping_add(4);
-                                Some(PpcStepResult::Stepped)
-                            }
-                            None => Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: false,
-                            }),
-                        }
-                    }
-                    151 => {
-                        let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                        let addr = base.wrapping_add(self.gpr[rb]);
-                        if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                            return Some(PpcStepResult::Exception(PpcException::Alignment {
-                                addr,
-                                size: 4,
-                                access: PpcMemoryAccess::Store,
-                            }));
-                        }
-                        match mem.write_u32_be(addr, self.gpr[rs_or_rt]) {
-                            Some(()) => {
-                                self.pc = self.pc.wrapping_add(4);
-                                Some(PpcStepResult::Stepped)
-                            }
-                            None => Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: true,
-                            }),
-                        }
-                    }
-                    183 => {
-                        if ra == 0 {
-                            return Some(Self::illegal_instruction_result(
-                                instr_word,
-                                PpcIllegalInstructionReason::InvalidForm,
-                            ));
-                        }
-                        let addr = self.gpr[ra].wrapping_add(self.gpr[rb]);
-                        if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                            return Some(PpcStepResult::Exception(PpcException::Alignment {
-                                addr,
-                                size: 4,
-                                access: PpcMemoryAccess::Store,
-                            }));
-                        }
-                        match mem.write_u32_be(addr, self.gpr[rs_or_rt]) {
-                            Some(()) => {
-                                self.gpr[ra] = addr;
-                                self.pc = self.pc.wrapping_add(4);
-                                Some(PpcStepResult::Stepped)
-                            }
-                            None => Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: true,
-                            }),
-                        }
-                    }
-                    215 => {
-                        let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                        let addr = base.wrapping_add(self.gpr[rb]);
-                        match mem.write_u8(addr, (self.gpr[rs_or_rt] & 0xff) as u8) {
-                            Some(()) => {
-                                self.pc = self.pc.wrapping_add(4);
-                                Some(PpcStepResult::Stepped)
-                            }
-                            None => Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: true,
-                            }),
-                        }
-                    }
-                    266 | 778 => {
-                        let overflow = Self::signed_add_overflow(self.gpr[ra], self.gpr[rb], false);
-                        let result = self.gpr[ra].wrapping_add(self.gpr[rb]);
-                        self.gpr[rs_or_rt] = result;
-                        if xo == 778 {
-                            self.set_xer_ov_so(overflow);
-                        }
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    279 => {
-                        let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                        let addr = base.wrapping_add(self.gpr[rb]);
-                        if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x1) != 0 {
-                            return Some(PpcStepResult::Exception(PpcException::Alignment {
-                                addr,
-                                size: 2,
-                                access: PpcMemoryAccess::Load,
-                            }));
-                        }
-                        match mem.read_u16_be(addr) {
-                            Some(value) => {
-                                self.gpr[rs_or_rt] = u32::from(value);
-                                self.pc = self.pc.wrapping_add(4);
-                                Some(PpcStepResult::Stepped)
-                            }
-                            None => Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: false,
-                            }),
-                        }
-                    }
-                    339 => {
-                        let spr = (((instr_word >> 11) & 0x1f) << 5) | ((instr_word >> 16) & 0x1f);
-                        let value = match spr {
-                            1 => self.xer,
-                            8 => self.lr,
-                            9 => self.ctr,
-                            _ => {
-                                return Some(PpcStepResult::Unimplemented(
-                                    PpcDecodeError::UnsupportedSecondaryOpcode {
-                                        primary: 31,
-                                        secondary: 339,
-                                    },
-                                ));
-                            }
-                        };
-                        self.gpr[rs_or_rt] = value;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    467 => {
-                        let spr = (((instr_word >> 11) & 0x1f) << 5) | ((instr_word >> 16) & 0x1f);
-                        let value = self.gpr[rs_or_rt];
-                        match spr {
-                            1 => self.xer = value,
-                            8 => self.lr = value,
-                            9 => self.ctr = value,
-                            _ => {
-                                return Some(PpcStepResult::Unimplemented(
-                                    PpcDecodeError::UnsupportedSecondaryOpcode {
-                                        primary: 31,
-                                        secondary: 467,
-                                    },
-                                ));
-                            }
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    407 => {
-                        let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                        let addr = base.wrapping_add(self.gpr[rb]);
-                        if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x1) != 0 {
-                            return Some(PpcStepResult::Exception(PpcException::Alignment {
-                                addr,
-                                size: 2,
-                                access: PpcMemoryAccess::Store,
-                            }));
-                        }
-                        match mem.write_u16_be(addr, (self.gpr[rs_or_rt] & 0xffff) as u16) {
-                            Some(()) => {
-                                self.pc = self.pc.wrapping_add(4);
-                                Some(PpcStepResult::Stepped)
-                            }
-                            None => Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: true,
-                            }),
-                        }
-                    }
-                    792 => {
-                        let n = self.gpr[rb] & 0x3f;
-                        let signed = self.gpr[rs_or_rt] as i32;
-                        let (result, ca) = if n == 0 {
-                            (signed as u32, false)
-                        } else if n >= 32 {
-                            ((signed >> 31) as u32, signed < 0)
-                        } else {
-                            let bits_lost = self.gpr[rs_or_rt] & ((1u32 << n) - 1);
-                            ((signed >> n) as u32, signed < 0 && bits_lost != 0)
-                        };
-                        self.gpr[ra] = result;
-                        self.set_xer_ca(ca);
-                        if rc {
-                            self.update_cr0_from_signed(result);
-                        }
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    _ => None,
-                }
-            }
-            32 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 4,
-                        access: PpcMemoryAccess::Load,
-                    }));
-                }
-                match mem.read_u32_be(addr) {
-                    Some(value) => {
-                        self.gpr[rt] = value;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: false,
-                    }),
-                }
-            }
-            33 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra == 0 || ra == rt {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let addr = self.gpr[ra].wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 4,
-                        access: PpcMemoryAccess::Load,
-                    }));
-                }
-                match mem.read_u32_be(addr) {
-                    Some(value) => {
-                        self.gpr[rt] = value;
-                        self.gpr[ra] = addr;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: false,
-                    }),
-                }
-            }
-            34 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                match mem.read_u8(addr) {
-                    Some(value) => {
-                        self.gpr[rt] = u32::from(value);
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: false,
-                    }),
-                }
-            }
-            35 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra == 0 || ra == rt {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let addr = self.gpr[ra].wrapping_add(i32::from(d) as u32);
-                match mem.read_u8(addr) {
-                    Some(value) => {
-                        self.gpr[rt] = u32::from(value);
-                        self.gpr[ra] = addr;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: false,
-                    }),
-                }
-            }
-            36 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 4,
-                        access: PpcMemoryAccess::Store,
-                    }));
-                }
-                match mem.write_u32_be(addr, self.gpr[rs]) {
-                    Some(()) => {
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    }),
-                }
-            }
-            37 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra == 0 {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let addr = self.gpr[ra].wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 4,
-                        access: PpcMemoryAccess::Store,
-                    }));
-                }
-                match mem.write_u32_be(addr, self.gpr[rs]) {
-                    Some(()) => {
-                        self.gpr[ra] = addr;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    }),
-                }
-            }
-            38 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                match mem.write_u8(addr, (self.gpr[rs] & 0xff) as u8) {
-                    Some(()) => {
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    }),
-                }
-            }
-            39 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra == 0 {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let addr = self.gpr[ra].wrapping_add(i32::from(d) as u32);
-                match mem.write_u8(addr, (self.gpr[rs] & 0xff) as u8) {
-                    Some(()) => {
-                        self.gpr[ra] = addr;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    }),
-                }
-            }
-            40 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x1) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 2,
-                        access: PpcMemoryAccess::Load,
-                    }));
-                }
-                match mem.read_u16_be(addr) {
-                    Some(value) => {
-                        self.gpr[rt] = u32::from(value);
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: false,
-                    }),
-                }
-            }
-            41 | 43 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra == 0 || ra == rt {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let addr = self.gpr[ra].wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x1) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 2,
-                        access: PpcMemoryAccess::Load,
-                    }));
-                }
-                match mem.read_u16_be(addr) {
-                    Some(value) => {
-                        self.gpr[rt] = if primary == 43 {
-                            (value as i16) as i32 as u32
-                        } else {
-                            u32::from(value)
-                        };
-                        self.gpr[ra] = addr;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: false,
-                    }),
-                }
-            }
-            42 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x1) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 2,
-                        access: PpcMemoryAccess::Load,
-                    }));
-                }
-                match mem.read_u16_be(addr) {
-                    Some(value) => {
-                        self.gpr[rt] = (value as i16) as i32 as u32;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: false,
-                    }),
-                }
-            }
-            44 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x1) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 2,
-                        access: PpcMemoryAccess::Store,
-                    }));
-                }
-                match mem.write_u16_be(addr, (self.gpr[rs] & 0xffff) as u16) {
-                    Some(()) => {
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    }),
-                }
-            }
-            45 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra == 0 {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let addr = self.gpr[ra].wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x1) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 2,
-                        access: PpcMemoryAccess::Store,
-                    }));
-                }
-                match mem.write_u16_be(addr, (self.gpr[rs] & 0xffff) as u16) {
-                    Some(()) => {
-                        self.gpr[ra] = addr;
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    None => Some(PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    }),
-                }
-            }
-            46 => {
-                let rt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra >= rt {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let mut addr = base.wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 4,
-                        access: PpcMemoryAccess::Load,
-                    }));
-                }
-                for reg in rt..=31 {
-                    match mem.read_u32_be(addr) {
-                        Some(value) => {
-                            self.gpr[reg] = value;
-                            addr = addr.wrapping_add(4);
-                        }
-                        None => {
-                            return Some(PpcStepResult::MemoryFault {
-                                addr,
-                                was_write: false,
-                            });
-                        }
-                    }
-                }
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            47 => {
-                let rs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let mut addr = base.wrapping_add(i32::from(d) as u32);
-                if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                    return Some(PpcStepResult::Exception(PpcException::Alignment {
-                        addr,
-                        size: 4,
-                        access: PpcMemoryAccess::Store,
-                    }));
-                }
-                for reg in rs..=31 {
-                    if mem.write_u32_be(addr, self.gpr[reg]).is_none() {
-                        return Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: true,
-                        });
-                    }
-                    addr = addr.wrapping_add(4);
-                }
-                self.pc = self.pc.wrapping_add(4);
-                Some(PpcStepResult::Stepped)
-            }
-            48 | 50 => {
-                if !self.msr_fp_available() {
-                    return Some(PpcStepResult::Exception(
-                        PpcException::FloatingPointUnavailable,
-                    ));
-                }
-                let frt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                if primary == 48 {
-                    if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                        return Some(PpcStepResult::Exception(PpcException::Alignment {
-                            addr,
-                            size: 4,
-                            access: PpcMemoryAccess::Load,
-                        }));
-                    }
-                    match mem.read_u32_be(addr) {
-                        Some(bits32) => {
-                            self.fpr[frt] = (f32::from_bits(bits32) as f64).to_bits();
-                            self.pc = self.pc.wrapping_add(4);
-                            Some(PpcStepResult::Stepped)
-                        }
-                        None => Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        }),
-                    }
-                } else {
-                    if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x7) != 0 {
-                        return Some(PpcStepResult::Exception(PpcException::Alignment {
-                            addr,
-                            size: 8,
-                            access: PpcMemoryAccess::Load,
-                        }));
-                    }
-                    match mem.read_u64_be(addr) {
-                        Some(bits) => {
-                            self.fpr[frt] = bits;
-                            self.pc = self.pc.wrapping_add(4);
-                            Some(PpcStepResult::Stepped)
-                        }
-                        None => Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        }),
-                    }
-                }
-            }
-            49 | 51 => {
-                if !self.msr_fp_available() {
-                    return Some(PpcStepResult::Exception(
-                        PpcException::FloatingPointUnavailable,
-                    ));
-                }
-                let frt = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra == 0 {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let addr = self.gpr[ra].wrapping_add(i32::from(d) as u32);
-                if primary == 49 {
-                    if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                        return Some(PpcStepResult::Exception(PpcException::Alignment {
-                            addr,
-                            size: 4,
-                            access: PpcMemoryAccess::Load,
-                        }));
-                    }
-                    match mem.read_u32_be(addr) {
-                        Some(bits32) => {
-                            self.fpr[frt] = (f32::from_bits(bits32) as f64).to_bits();
-                            self.gpr[ra] = addr;
-                            self.pc = self.pc.wrapping_add(4);
-                            Some(PpcStepResult::Stepped)
-                        }
-                        None => Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        }),
-                    }
-                } else {
-                    if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x7) != 0 {
-                        return Some(PpcStepResult::Exception(PpcException::Alignment {
-                            addr,
-                            size: 8,
-                            access: PpcMemoryAccess::Load,
-                        }));
-                    }
-                    match mem.read_u64_be(addr) {
-                        Some(bits) => {
-                            self.fpr[frt] = bits;
-                            self.gpr[ra] = addr;
-                            self.pc = self.pc.wrapping_add(4);
-                            Some(PpcStepResult::Stepped)
-                        }
-                        None => Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        }),
-                    }
-                }
-            }
-            52 | 54 => {
-                if !self.msr_fp_available() {
-                    return Some(PpcStepResult::Exception(
-                        PpcException::FloatingPointUnavailable,
-                    ));
-                }
-                let frs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                let base = if ra == 0 { 0 } else { self.gpr[ra] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                if primary == 52 {
-                    if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                        return Some(PpcStepResult::Exception(PpcException::Alignment {
-                            addr,
-                            size: 4,
-                            access: PpcMemoryAccess::Store,
-                        }));
-                    }
-                    match mem.write_u32_be(addr, self.fp_single_bits(self.fpr[frs])) {
-                        Some(()) => {
-                            self.pc = self.pc.wrapping_add(4);
-                            Some(PpcStepResult::Stepped)
-                        }
-                        None => Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: true,
-                        }),
-                    }
-                } else {
-                    if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x7) != 0 {
-                        return Some(PpcStepResult::Exception(PpcException::Alignment {
-                            addr,
-                            size: 8,
-                            access: PpcMemoryAccess::Store,
-                        }));
-                    }
-                    match mem.write_u64_be(addr, self.fpr[frs]) {
-                        Some(()) => {
-                            self.pc = self.pc.wrapping_add(4);
-                            Some(PpcStepResult::Stepped)
-                        }
-                        None => Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: true,
-                        }),
-                    }
-                }
-            }
-            53 | 55 => {
-                if !self.msr_fp_available() {
-                    return Some(PpcStepResult::Exception(
-                        PpcException::FloatingPointUnavailable,
-                    ));
-                }
-                let frs = ((instr_word >> 21) & 0x1f) as usize;
-                let ra = ((instr_word >> 16) & 0x1f) as usize;
-                let d = instr_word as u16 as i16;
-                if ra == 0 {
-                    return Some(Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    ));
-                }
-                let addr = self.gpr[ra].wrapping_add(i32::from(d) as u32);
-                if primary == 53 {
-                    if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x3) != 0 {
-                        return Some(PpcStepResult::Exception(PpcException::Alignment {
-                            addr,
-                            size: 4,
-                            access: PpcMemoryAccess::Store,
-                        }));
-                    }
-                    match mem.write_u32_be(addr, self.fp_single_bits(self.fpr[frs])) {
-                        Some(()) => {
-                            self.gpr[ra] = addr;
-                            self.pc = self.pc.wrapping_add(4);
-                            Some(PpcStepResult::Stepped)
-                        }
-                        None => Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: true,
-                        }),
-                    }
-                } else {
-                    if self.alignment_policy == PpcAlignmentPolicy::Trap && (addr & 0x7) != 0 {
-                        return Some(PpcStepResult::Exception(PpcException::Alignment {
-                            addr,
-                            size: 8,
-                            access: PpcMemoryAccess::Store,
-                        }));
-                    }
-                    match mem.write_u64_be(addr, self.fpr[frs]) {
-                        Some(()) => {
-                            self.gpr[ra] = addr;
-                            self.pc = self.pc.wrapping_add(4);
-                            Some(PpcStepResult::Stepped)
-                        }
-                        None => Some(PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: true,
-                        }),
-                    }
-                }
-            }
-            59 => {
-                if !self.msr_fp_available() {
-                    return Some(PpcStepResult::Exception(
-                        PpcException::FloatingPointUnavailable,
-                    ));
-                }
-                let xo = (instr_word >> 1) & 0x1f;
-                let frt = ((instr_word >> 21) & 0x1f) as usize;
-                let fra = ((instr_word >> 16) & 0x1f) as usize;
-                let frb = ((instr_word >> 11) & 0x1f) as usize;
-                let frc = ((instr_word >> 6) & 0x1f) as usize;
-                let rc = (instr_word & 0x1) != 0;
-                let result = match xo {
-                    20 => {
-                        let a = f64::from_bits(self.fpr[fra]);
-                        let b = f64::from_bits(self.fpr[frb]);
-                        (a - b) as f32
-                    }
-                    21 => {
-                        let a = f64::from_bits(self.fpr[fra]);
-                        let b = f64::from_bits(self.fpr[frb]);
-                        (a + b) as f32
-                    }
-                    25 => {
-                        let a = f64::from_bits(self.fpr[fra]);
-                        let c = f64::from_bits(self.fpr[frc]);
-                        (a * c) as f32
-                    }
-                    28 => {
-                        let a = f64::from_bits(self.fpr[fra]);
-                        let b = f64::from_bits(self.fpr[frb]);
-                        let c = f64::from_bits(self.fpr[frc]);
-                        a.mul_add(c, -b) as f32
-                    }
-                    29 => {
-                        let a = f64::from_bits(self.fpr[fra]);
-                        let b = f64::from_bits(self.fpr[frb]);
-                        let c = f64::from_bits(self.fpr[frc]);
-                        a.mul_add(c, b) as f32
-                    }
-                    30 => {
-                        let a = f64::from_bits(self.fpr[fra]);
-                        let b = f64::from_bits(self.fpr[frb]);
-                        let c = f64::from_bits(self.fpr[frc]);
-                        (-a.mul_add(c, -b)) as f32
-                    }
-                    31 => {
-                        let a = f64::from_bits(self.fpr[fra]);
-                        let b = f64::from_bits(self.fpr[frb]);
-                        let c = f64::from_bits(self.fpr[frc]);
-                        (-a.mul_add(c, b)) as f32
-                    }
-                    _ => return None,
-                };
-                self.finish_fp_single_result(frt as u8, (result as f64).to_bits(), rc);
-                Some(PpcStepResult::Stepped)
-            }
-            63 => {
-                let xo = (instr_word >> 1) & 0x3ff;
-                let fra = ((instr_word >> 16) & 0x1f) as usize;
-                // Decode malformed unary forms before checking FP availability,
-                // just as the regular instruction path does.
-                if matches!(xo, 12 | 26) && fra != 0 {
-                    return None;
-                }
-                if !self.msr_fp_available() {
-                    return Some(PpcStepResult::Exception(
-                        PpcException::FloatingPointUnavailable,
-                    ));
-                }
-                let frt = ((instr_word >> 21) & 0x1f) as u8;
-                let bf = ((instr_word >> 23) & 0x7) as u8;
-                let frb = ((instr_word >> 11) & 0x1f) as usize;
-                let rc = (instr_word & 0x1) != 0;
-                match xo {
-                    12 => self
-                        .try_fast_frsp(frt, self.fpr[frb], rc)
-                        .then_some(PpcStepResult::Stepped),
-                    26 => {
-                        self.execute_frsqrte(frt, self.fpr[frb], rc);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    0 | 32 => {
-                        let a = f64::from_bits(self.fpr[fra]);
-                        let b = f64::from_bits(self.fpr[frb]);
-                        let nibble: u8 = if a.is_nan() || b.is_nan() {
-                            0b0001
-                        } else if a < b {
-                            0b1000
-                        } else if a > b {
-                            0b0100
-                        } else {
-                            0b0010
-                        };
-                        self.set_cr_field(bf, nibble);
-                        self.set_fpscr_compare_result(nibble);
-                        self.pc = self.pc.wrapping_add(4);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    72 => {
-                        self.finish_fp_result(frt, self.fpr[frb], rc);
-                        Some(PpcStepResult::Stepped)
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        }
     }
 
     fn is_floating_point_instruction(instr: PpcInstr) -> bool {
@@ -3271,6 +1830,33 @@ impl PpcCpu {
 
     /// `fadds`/`fsubs`/`fmuls`/`fdivs`: a native fast path, falling back to
     /// the software reference for every case it does not prove exact.
+    /// Execute `fcmpu` (`ordered == false`) or `fcmpo` (`ordered == true`),
+    /// updating CR field `bf`, `FPSCR[FPCC]`, and invalid-operation flags.
+    pub(crate) fn execute_fp_compare(&mut self, bf: u8, a_bits: u64, b_bits: u64, ordered: bool) {
+        let a = f64::from_bits(a_bits);
+        let b = f64::from_bits(b_bits);
+        let nibble: u8 = if a.is_nan() || b.is_nan() {
+            0b0001 // UNO (the LSB-numbered bit 3 = SO/UNO)
+        } else if a < b {
+            0b1000 // LT
+        } else if a > b {
+            0b0100 // GT
+        } else {
+            0b0010 // EQ
+        };
+        self.set_cr_field(bf, nibble);
+        self.set_fpscr_compare_result(nibble);
+        if Self::is_signaling_nan(a_bits) || Self::is_signaling_nan(b_bits) {
+            let mut invalid = 1u32 << FPSCR_VXSNAN;
+            if ordered && !self.fpscr_bit(FPSCR_VE) {
+                invalid |= 1u32 << FPSCR_VXVC;
+            }
+            self.apply_fp_status(ApStatus::INVALID_OP, invalid, false, false);
+        } else if ordered && (Self::fp_is_nan(a_bits) || Self::fp_is_nan(b_bits)) {
+            self.apply_fp_status(ApStatus::INVALID_OP, 1u32 << FPSCR_VXVC, false, false);
+        }
+    }
+
     fn execute_single_binary(
         &mut self,
         frt: u8,
@@ -4207,65 +2793,6 @@ impl PpcCpu {
         )
     }
 
-    #[inline]
-    fn fast_instruction(word: u32) -> bool {
-        match word {
-            0x6000_0000 | 0x4E80_0020 => true,
-            _ => match (word >> 26) & 0x3f {
-                7 | 8 | 10..=16 | 18 | 20 | 21 | 23..=29 | 32..=55 => true,
-                19 => matches!((word >> 1) & 0x03ff, 16 | 528),
-                59 => matches!((word >> 1) & 0x001f, 20 | 21 | 25 | 28..=31),
-                31 => matches!(
-                    (word >> 1) & 0x03ff,
-                    0 | 8
-                        | 10
-                        | 23
-                        | 24
-                        | 26
-                        | 28
-                        | 32
-                        | 40
-                        | 55
-                        | 60
-                        | 87
-                        | 104
-                        | 124
-                        | 151
-                        | 183
-                        | 215
-                        | 235
-                        | 266
-                        | 279
-                        | 284
-                        | 316
-                        | 339
-                        | 407
-                        | 412
-                        | 444
-                        | 467
-                        | 476
-                        | 520
-                        | 522
-                        | 536
-                        | 552
-                        | 616
-                        | 747
-                        | 778
-                        | 792
-                        | 824
-                        | 922
-                        | 954
-                ),
-                63 => match (word >> 1) & 0x03ff {
-                    12 | 26 => word & (0x1f << 16) == 0,
-                    0 | 32 | 72 => true,
-                    _ => false,
-                },
-                _ => false,
-            },
-        }
-    }
-
     /// Move the cached block at `cache_index` (shown to be unchanged) to
     /// `memory_token`, along with its JIT entry.
     fn adopt_basic_block_token(&mut self, cache_index: usize, memory_token: u64, epoch: u64) {
@@ -4303,6 +2830,9 @@ impl PpcCpu {
         )]
         chain: bool,
     ) -> Option<PpcBasicBlockRunResult> {
+        if self.basic_block_cache.is_empty() {
+            self.basic_block_cache = vec![None; PPC_BASIC_BLOCK_CACHE_MAX_ENTRIES];
+        }
         let start_pc = self.pc;
         let cache_index = Self::basic_block_cache_index(start_pc);
         let code_epoch = mem.code_epoch().unwrap_or(0);
@@ -4336,7 +2866,8 @@ impl PpcCpu {
                 }
             } else {
                 let mut words = [0; PPC_BASIC_BLOCK_MAX_INSTRUCTIONS];
-                let mut decoded = [None; PPC_BASIC_BLOCK_MAX_INSTRUCTIONS];
+                let mut decoded = [Err(PpcDecodeError::UnsupportedPrimaryOpcode(0));
+                    PPC_BASIC_BLOCK_MAX_INSTRUCTIONS];
                 let mut len = 0usize;
                 let mut pc = start_pc;
                 while len < words.len()
@@ -4349,7 +2880,7 @@ impl PpcCpu {
                         break;
                     }
                     words[len] = word;
-                    decoded[len] = (!Self::fast_instruction(word)).then(|| decode(word));
+                    decoded[len] = decode(word);
                     len += 1;
                     if Self::instruction_ends_basic_block(word)
                         || Self::instruction_may_write_memory(word)
@@ -4500,51 +3031,25 @@ impl PpcCpu {
             self.time_base = self.time_base.wrapping_add(1);
             return Some(PpcBasicBlockRunResult::Advanced(2));
         }
-        let mut completed = 0u64;
-        let mut write_observer = PpcNoopMemoryWriteObserver;
-        // The builder ends a block at its first branch or store, so execution
-        // cannot leave the block between iterations without returning an error.
-        for instruction_index in 0..stop_before {
-            if completed >= max_cycles {
-                break;
-            }
-            let word = self.basic_block_cache[cache_index].as_ref()?.words[instruction_index];
-            let decoded = self.basic_block_cache[cache_index].as_ref()?.decoded[instruction_index];
-            let pc = self.pc;
-            let step_result = if let Some(decoded) = decoded {
-                let decoded = match decoded {
-                    Ok(decoded) => decoded,
-                    Err(error) => {
-                        let result = Self::decode_error_illegal_instruction(word, error).map_or(
-                            PpcStepResult::Unimplemented(error),
-                            PpcStepResult::Exception,
-                        );
-                        return Some(PpcBasicBlockRunResult::Stop {
-                            pc,
-                            completed,
-                            result,
-                        });
-                    }
-                };
-                self.step_decoded_with_write_observer(mem, word, decoded, &mut write_observer)
-            } else {
-                self.step_fast_unobserved(mem, word)
-                    .unwrap_or_else(|| self.step(mem, word))
-            };
-            match step_result {
-                PpcStepResult::Stepped => {
-                    completed += 1;
-                }
-                result => {
-                    return Some(PpcBasicBlockRunResult::Stop {
-                        pc,
-                        completed,
-                        result,
-                    });
-                }
-            }
+        let limit = stop_before.min(usize::try_from(max_cycles).unwrap_or(usize::MAX));
+        if limit == 0 {
+            return Some(PpcBasicBlockRunResult::Advanced(0));
         }
-        Some(PpcBasicBlockRunResult::Advanced(completed))
+        let mut write_observer = PpcNoopMemoryWriteObserver;
+        // Swap the cache Vec out (3 words, zero allocation) so we can borrow
+        // the cached block slice directly across `&mut self` step execution.
+        let cache = std::mem::take(&mut self.basic_block_cache);
+        let run_result = match cache.get(cache_index).and_then(Option::as_ref) {
+            Some(entry) => Some(self.execute_decoded_block(
+                mem,
+                &entry.words[..limit],
+                &entry.decoded[..limit],
+                &mut write_observer,
+            )),
+            None => None,
+        };
+        self.basic_block_cache = cache;
+        run_result
     }
 
     /// Run with a per-import dispatcher. Whenever the PC enters
@@ -4880,9 +3385,7 @@ impl PpcCpu {
                     PpcFastImportStubResult::Stop(result) => return result,
                 }
             }
-            let step_result = self
-                .step_fast_unobserved(mem, word)
-                .unwrap_or_else(|| self.step(mem, word));
+            let step_result = self.step(mem, word);
             match step_result {
                 PpcStepResult::Stepped => {
                     cycles = cycles.saturating_add(1);
@@ -5578,10 +4081,70 @@ impl PpcCpu {
                 return PpcStepResult::Unimplemented(e);
             }
         };
-        self.step_decoded_with_write_observer(mem, instr_word, decoded, write_observer)
+        match self.execute_decoded_block(mem, &[instr_word], &[Ok(decoded)], write_observer) {
+            PpcBasicBlockRunResult::Advanced(_) => PpcStepResult::Stepped,
+            PpcBasicBlockRunResult::Stop { result, .. } => result,
+        }
     }
 
-    fn step_decoded_with_write_observer<
+    fn execute_decoded_block<
+        M: PpcMemory + ?Sized,
+        W: PpcMemoryWriteObserver + ?Sized,
+    >(
+        &mut self,
+        mem: &mut M,
+        words: &[u32],
+        decoded: &[PpcDecodedInstruction],
+        write_observer: &mut W,
+    ) -> PpcBasicBlockRunResult {
+        let mut completed = 0u64;
+        let fp_available = self.msr_fp_available();
+        let trap_alignment = self.alignment_policy == PpcAlignmentPolicy::Trap;
+        for (&instr_word, &entry) in words.iter().zip(decoded.iter()) {
+            let pc = self.pc;
+            let decoded = match entry {
+                Ok(decoded) => decoded,
+                Err(error) => {
+                    self.time_base = self.time_base.wrapping_add(completed);
+                    let result = Self::decode_error_illegal_instruction(instr_word, error).map_or(
+                        PpcStepResult::Unimplemented(error),
+                        PpcStepResult::Exception,
+                    );
+                    return PpcBasicBlockRunResult::Stop {
+                        pc,
+                        completed,
+                        result,
+                    };
+                }
+            };
+            match self.step_decoded_inline(
+                mem,
+                instr_word,
+                decoded,
+                write_observer,
+                fp_available,
+                trap_alignment,
+                completed,
+            ) {
+                PpcStepResult::Stepped => {
+                    completed += 1;
+                }
+                result => {
+                    self.time_base = self.time_base.wrapping_add(completed);
+                    return PpcBasicBlockRunResult::Stop {
+                        pc,
+                        completed,
+                        result,
+                    };
+                }
+            }
+        }
+        self.time_base = self.time_base.wrapping_add(completed);
+        PpcBasicBlockRunResult::Advanced(completed)
+    }
+
+    #[inline(always)]
+    fn step_decoded_inline<
         M: PpcMemory + ?Sized,
         W: PpcMemoryWriteObserver + ?Sized,
     >(
@@ -5590,11 +4153,14 @@ impl PpcCpu {
         instr_word: u32,
         decoded: PpcInstr,
         write_observer: &mut W,
+        fp_available: bool,
+        trap_alignment: bool,
+        completed: u64,
     ) -> PpcStepResult {
-        if !self.msr_fp_available() && Self::is_floating_point_instruction(decoded) {
+        if !fp_available && Self::is_floating_point_instruction(decoded) {
             return PpcStepResult::Exception(PpcException::FloatingPointUnavailable);
         }
-        if self.alignment_policy == PpcAlignmentPolicy::Trap
+        if trap_alignment
             && Self::may_require_data_alignment_check(instr_word)
             && let Some(exception) = self.load_store_alignment_exception(decoded)
         {
@@ -6929,29 +5495,12 @@ impl PpcCpu {
                 // side effects for unordered operands.
                 let a_bits = self.fpr[fra as usize];
                 let b_bits = self.fpr[frb as usize];
-                let a = f64::from_bits(a_bits);
-                let b = f64::from_bits(b_bits);
-                let nibble: u8 = if a.is_nan() || b.is_nan() {
-                    0b0001 // UNO (the LSB-numbered bit 3 = SO/UNO)
-                } else if a < b {
-                    0b1000 // LT
-                } else if a > b {
-                    0b0100 // GT
-                } else {
-                    0b0010 // EQ
-                };
-                self.set_cr_field(bf, nibble);
-                self.set_fpscr_compare_result(nibble);
-                let ordered = matches!(decoded, PpcInstr::Fcmpo { .. });
-                if Self::is_signaling_nan(a_bits) || Self::is_signaling_nan(b_bits) {
-                    let mut invalid = 1u32 << FPSCR_VXSNAN;
-                    if ordered && !self.fpscr_bit(FPSCR_VE) {
-                        invalid |= 1u32 << FPSCR_VXVC;
-                    }
-                    self.apply_fp_status(ApStatus::INVALID_OP, invalid, false, false);
-                } else if ordered && (Self::fp_is_nan(a_bits) || Self::fp_is_nan(b_bits)) {
-                    self.apply_fp_status(ApStatus::INVALID_OP, 1u32 << FPSCR_VXVC, false, false);
-                }
+                self.execute_fp_compare(
+                    bf,
+                    a_bits,
+                    b_bits,
+                    matches!(decoded, PpcInstr::Fcmpo { .. }),
+                );
                 self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfd { frs, ra, d } => {
@@ -7753,9 +6302,10 @@ impl PpcCpu {
                 self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Mftb { rt, tbr } => {
+                let tb = self.time_base.wrapping_add(completed);
                 self.gpr[rt as usize] = match tbr {
-                    268 => self.time_base as u32,
-                    269 => (self.time_base >> 32) as u32,
+                    268 => tb as u32,
+                    269 => (tb >> 32) as u32,
                     _ => unreachable!("decoder rejects unsupported time-base registers"),
                 };
                 self.pc = self.pc.wrapping_add(4);
@@ -8166,7 +6716,6 @@ impl PpcCpu {
                 self.pc = self.pc.wrapping_add(4);
             }
         }
-        self.time_base = self.time_base.wrapping_add(1);
         PpcStepResult::Stepped
     }
 }
@@ -8878,27 +7427,6 @@ mod tests {
     }
 
     #[test]
-    fn fast_instruction_classifier_matches_dispatcher() {
-        let mut memory = PpcSectionMem::new();
-        let mut cpu = PpcCpu::new();
-
-        // Exercise every primary/XO combination with the remaining fields
-        // zeroed. This keeps the cached classification conservative: a word
-        // is only omitted from predecoding when the raw dispatcher accepts it.
-        for primary in 0..64u32 {
-            for xo in 0..1024u32 {
-                let word = (primary << 26) | (xo << 1);
-                let dispatched = cpu.step_fast_unobserved(&mut memory, word).is_some();
-                assert_eq!(
-                    PpcCpu::fast_instruction(word),
-                    dispatched,
-                    "primary={primary}, xo={xo}, word={word:#010x}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn decode_cache_reuses_repeated_successful_instruction_words() {
         let mut cpu = PpcCpu::new();
 
@@ -8990,7 +7518,6 @@ mod fast_frsp_tests {
             for fra in 0..32 {
                 for rc in [0, 1] {
                     let word = (63 << 26) | (3 << 21) | (fra << 16) | (2 << 11) | (xo << 1) | rc;
-                    assert_eq!(PpcCpu::fast_instruction(word), fra == 0);
                     for fp_available in [false, true] {
                         if fra == 0 && fp_available {
                             continue; // Valid arithmetic is covered below.
