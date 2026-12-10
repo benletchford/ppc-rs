@@ -1456,7 +1456,8 @@ fn fp_load_store_helpers_check_msr_fp_available() {
         ];
         let run = |jit| {
             let mut memory = PpcSectionMem::new();
-            memory.add_readonly_region(CODE, words.into_iter().flat_map(u32::to_be_bytes).collect());
+            memory
+                .add_readonly_region(CODE, words.into_iter().flat_map(u32::to_be_bytes).collect());
             let mut data = vec![0x5Au8; 64];
             data[0..8].copy_from_slice(&3.5f64.to_bits().to_be_bytes());
             data[8..16].copy_from_slice(&7.25f64.to_bits().to_be_bytes());
@@ -1525,11 +1526,26 @@ fn fp_load_store_helpers_check_msr_fp_available() {
             },
             "{name}: interpreter must raise FloatingPointUnavailable"
         );
-        assert_eq!(expected.1, CODE, "{name}: pc must stay at faulting instruction");
+        assert_eq!(
+            expected.1, CODE,
+            "{name}: pc must stay at faulting instruction"
+        );
         assert_eq!(expected.2, DATA, "{name}: gpr[ra] must not update on fault");
-        assert_eq!(expected.3, 9.5f64.to_bits(), "{name}: fpr must not change on fault");
-        assert_eq!(expected.4, Some(0x1122_3344_5566_7788), "{name}: RAM[0..8] must not change");
-        assert_eq!(expected.5, Some(0x8877_6655_4433_2211), "{name}: RAM[8..16] must not change");
+        assert_eq!(
+            expected.3,
+            9.5f64.to_bits(),
+            "{name}: fpr must not change on fault"
+        );
+        assert_eq!(
+            expected.4,
+            Some(0x1122_3344_5566_7788),
+            "{name}: RAM[0..8] must not change"
+        );
+        assert_eq!(
+            expected.5,
+            Some(0x8877_6655_4433_2211),
+            "{name}: RAM[8..16] must not change"
+        );
         assert_eq!(run(true), expected, "{name}: JIT must match interpreter");
     }
 }
