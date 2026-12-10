@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.3](https://github.com/benletchford/ppc-rs/compare/ppc-v0.9.2...ppc-v0.9.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **jit:** check floating-point availability before loads and stores ([0d4996c](https://github.com/benletchford/ppc-rs/commit/0d4996c29588557201f7c1739836ff2425fbe2a7))
+
 ## [0.9.2](https://github.com/benletchford/ppc-rs/compare/ppc-v0.9.1...ppc-v0.9.2) (2026-11-25)
 
 
