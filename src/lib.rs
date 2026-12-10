@@ -5581,6 +5581,190 @@ impl PpcCpu {
         self.step_decoded_with_write_observer(mem, instr_word, decoded, write_observer)
     }
 
+    fn execute_fp_mul_add(
+        &mut self,
+        frt: u8,
+        fra: u8,
+        frc: u8,
+        frb: u8,
+        control: FpMulAddControl,
+        rc: bool,
+    ) {
+        let (a, c, b) = (
+            self.fpr[fra as usize],
+            self.fpr[frc as usize],
+            self.fpr[frb as usize],
+        );
+        let (mut result, truncated, invalid) = if control.single {
+            self.fp_mul_add_single(a, c, b, control.subtract_b, control.negate_result)
+        } else {
+            self.fp_mul_add(a, c, b, control.subtract_b, control.negate_result)
+        };
+        let adjusted = self.fp_adjusted_mul_add_result(a, c, b, control, &mut result);
+        if control.single {
+            self.finish_ap_single_result_adjusted(frt, result, truncated, adjusted, invalid, rc);
+        } else {
+            self.finish_ap_double_result_adjusted(frt, result, truncated, adjusted, invalid, rc);
+        }
+    }
+
+    #[inline(always)]
+    fn step_gpr_load<M: PpcMemory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        instr_word: u32,
+        rt: u8,
+        addr: u32,
+        update_ra: Option<u8>,
+        load: impl FnOnce(&mut M, u32) -> Option<u32>,
+    ) -> Option<PpcStepResult> {
+        if let Some(ra) = update_ra
+            && (ra == 0 || ra == rt)
+        {
+            return Some(Self::illegal_instruction_result(
+                instr_word,
+                PpcIllegalInstructionReason::InvalidForm,
+            ));
+        }
+        let Some(value) = load(mem, addr) else {
+            return Some(PpcStepResult::MemoryFault {
+                addr,
+                was_write: false,
+            });
+        };
+        self.gpr[rt as usize] = value;
+        if let Some(ra) = update_ra {
+            self.gpr[ra as usize] = addr;
+        }
+        self.pc = self.pc.wrapping_add(4);
+        None
+    }
+
+    #[inline(always)]
+    fn step_fpr_load<M: PpcMemory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        instr_word: u32,
+        frt: u8,
+        addr: u32,
+        update_ra: Option<u8>,
+        load: impl FnOnce(&mut M, u32) -> Option<u64>,
+    ) -> Option<PpcStepResult> {
+        if let Some(ra) = update_ra
+            && ra == 0
+        {
+            return Some(Self::illegal_instruction_result(
+                instr_word,
+                PpcIllegalInstructionReason::InvalidForm,
+            ));
+        }
+        let Some(bits) = load(mem, addr) else {
+            return Some(PpcStepResult::MemoryFault {
+                addr,
+                was_write: false,
+            });
+        };
+        self.fpr[frt as usize] = bits;
+        if let Some(ra) = update_ra {
+            self.gpr[ra as usize] = addr;
+        }
+        self.pc = self.pc.wrapping_add(4);
+        None
+    }
+
+    #[inline(always)]
+    fn step_store<M: PpcMemory + ?Sized, W: PpcMemoryWriteObserver + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        write_observer: &mut W,
+        instr_word: u32,
+        addr: u32,
+        update_ra: Option<u8>,
+        store: impl FnOnce(&mut Self, &mut M, &mut W, u32) -> Option<()>,
+    ) -> Option<PpcStepResult> {
+        if let Some(ra) = update_ra
+            && ra == 0
+        {
+            return Some(Self::illegal_instruction_result(
+                instr_word,
+                PpcIllegalInstructionReason::InvalidForm,
+            ));
+        }
+        if store(self, mem, write_observer, addr).is_none() {
+            return Some(PpcStepResult::MemoryFault {
+                addr,
+                was_write: true,
+            });
+        }
+        if let Some(ra) = update_ra {
+            self.gpr[ra as usize] = addr;
+        }
+        self.pc = self.pc.wrapping_add(4);
+        None
+    }
+
+    fn step_load_string<M: PpcMemory + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        rt: u8,
+        ea: u32,
+        n: u32,
+    ) -> Option<PpcStepResult> {
+        let mut current = u32::from(rt);
+        let mut i = 0u32;
+        while i < n {
+            if i.is_multiple_of(4) {
+                // New register: clear before packing.
+                self.gpr[(current & 0x1F) as usize] = 0;
+            }
+            let Some(byte) = mem.read_u8(ea.wrapping_add(i)) else {
+                return Some(PpcStepResult::MemoryFault {
+                    addr: ea.wrapping_add(i),
+                    was_write: false,
+                });
+            };
+            let shift = 24 - (i % 4) * 8;
+            self.gpr[(current & 0x1F) as usize] |= u32::from(byte) << shift;
+            i += 1;
+            if i.is_multiple_of(4) {
+                current = current.wrapping_add(1);
+            }
+        }
+        self.pc = self.pc.wrapping_add(4);
+        None
+    }
+
+    fn step_store_string<M: PpcMemory + ?Sized, W: PpcMemoryWriteObserver + ?Sized>(
+        &mut self,
+        mem: &mut M,
+        write_observer: &mut W,
+        rs: u8,
+        ea: u32,
+        n: u32,
+    ) -> Option<PpcStepResult> {
+        let mut current = u32::from(rs);
+        let mut i = 0u32;
+        while i < n {
+            let shift = 24 - (i % 4) * 8;
+            let byte = ((self.gpr[(current & 0x1F) as usize] >> shift) & 0xFF) as u8;
+            if self
+                .write_u8_observed(mem, write_observer, ea.wrapping_add(i), byte)
+                .is_none()
+            {
+                return Some(PpcStepResult::MemoryFault {
+                    addr: ea.wrapping_add(i),
+                    was_write: true,
+                });
+            }
+            i += 1;
+            if i.is_multiple_of(4) {
+                current = current.wrapping_add(1);
+            }
+        }
+        self.pc = self.pc.wrapping_add(4);
+        None
+    }
+
     fn step_decoded_with_write_observer<
         M: PpcMemory + ?Sized,
         W: PpcMemoryWriteObserver + ?Sized,
@@ -6006,51 +6190,36 @@ impl PpcCpu {
                 }
             }
             PpcInstr::Lbz { rt, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                let value = match mem.read_u8(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = u32::from(value);
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.d_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                        m.read_u8(a).map(u32::from)
+                    })
+                {
+                    return early;
+                }
             }
             PpcInstr::Lhz { rt, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                let value = match mem.read_u16_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = u32::from(value);
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.d_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                        m.read_u16_be(a).map(u32::from)
+                    })
+                {
+                    return early;
+                }
             }
             PpcInstr::Stb { rs, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                // Per §3.3.2: stb writes the LOW 8 bits of RS,
-                // discarding the upper 24.
+                let addr = self.d_form_ea(ra, d);
+                // Per §3.3.2: stb writes the LOW 8 bits of RS, discarding the upper 24.
                 let value = (self.gpr[rs as usize] & 0xFF) as u8;
-                if self
-                    .write_u8_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u8_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lmw { rt, ra, d } => {
                 // Per §3.3.5: if RA is in the loaded range,
@@ -6085,258 +6254,141 @@ impl PpcCpu {
                 self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lwzu { rt, ra, d } => {
-                // "u"-form with RA=0 or RA==RT is invalid per spec.
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), PpcMemory::read_u32_be)
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
-                let value = match mem.read_u32_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = value;
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lbzu { rt, ra, d } => {
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), |m, a| {
+                        m.read_u8(a).map(u32::from)
+                    })
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
-                let value = match mem.read_u8(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = u32::from(value);
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lhzu { rt, ra, d } => {
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), |m, a| {
+                        m.read_u16_be(a).map(u32::from)
+                    })
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
-                let value = match mem.read_u16_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = u32::from(value);
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lha { rt, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                let value = match mem.read_u16_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                // Sign-extend the loaded halfword to 32 bits.
-                self.gpr[rt as usize] = (value as i16) as i32 as u32;
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.d_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                        m.read_u16_be(a).map(|v| (v as i16) as i32 as u32)
+                    })
+                {
+                    return early;
+                }
             }
             PpcInstr::Lhau { rt, ra, d } => {
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), |m, a| {
+                        m.read_u16_be(a).map(|v| (v as i16) as i32 as u32)
+                    })
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
-                let value = match mem.read_u16_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = (value as i16) as i32 as u32;
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stbu { rs, ra, d } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
+                let addr = self.update_form_ea(ra, d);
                 let value = (self.gpr[rs as usize] & 0xFF) as u8;
-                if self
-                    .write_u8_observed(mem, write_observer, addr, value)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u8_observed(m, w, a, value),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Sthu { rs, ra, d } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
+                let addr = self.update_form_ea(ra, d);
                 let value = (self.gpr[rs as usize] & 0xFFFF) as u16;
-                if self
-                    .write_u16_be_observed(mem, write_observer, addr, value)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u16_be_observed(m, w, a, value),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lfs { frt, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                let bits32 = match mem.read_u32_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                // Convert single → double, store as f64 bits.
-                let single = f32::from_bits(bits32);
-                self.fpr[frt as usize] = (single as f64).to_bits();
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.d_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_fpr_load(mem, instr_word, frt, addr, None, |m, a| {
+                        m.read_u32_be(a).map(|b| (f32::from_bits(b) as f64).to_bits())
+                    })
+                {
+                    return early;
+                }
             }
             PpcInstr::Lfsu { frt, ra, d } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_fpr_load(mem, instr_word, frt, addr, Some(ra), |m, a| {
+                        m.read_u32_be(a).map(|b| (f32::from_bits(b) as f64).to_bits())
+                    })
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
-                let bits32 = match mem.read_u32_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                let single = f32::from_bits(bits32);
-                self.fpr[frt as usize] = (single as f64).to_bits();
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lfd { frt, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                let bits = match mem.read_u64_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.fpr[frt as usize] = bits;
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.d_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_fpr_load(mem, instr_word, frt, addr, None, PpcMemory::read_u64_be)
+                {
+                    return early;
+                }
             }
             PpcInstr::Lfdu { frt, ra, d } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_fpr_load(mem, instr_word, frt, addr, Some(ra), PpcMemory::read_u64_be)
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
-                let bits = match mem.read_u64_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.fpr[frt as usize] = bits;
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfs { frs, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
+                let addr = self.d_form_ea(ra, d);
                 let bits32 = self.fp_single_bits(self.fpr[frs as usize]);
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, bits32)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u32_be_observed(m, w, a, bits32)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfsu { frs, ra, d } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
+                let addr = self.update_form_ea(ra, d);
                 let bits32 = self.fp_single_bits(self.fpr[frs as usize]);
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, bits32)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u32_be_observed(m, w, a, bits32),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Fadd { frt, fra, frb, rc } => {
                 let a_bits = self.fpr[fra as usize];
@@ -6640,232 +6692,144 @@ impl PpcCpu {
                 frc,
                 frb,
                 rc,
-            } => {
-                let (mut result, truncated, invalid) = self.fp_mul_add(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    false,
-                    false,
-                );
-                let adjusted = self.fp_adjusted_mul_add_result(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    FpMulAddControl {
-                        subtract_b: false,
-                        negate_result: false,
-                        single: false,
-                    },
-                    &mut result,
-                );
-                self.finish_ap_double_result_adjusted(
-                    frt, result, truncated, adjusted, invalid, rc,
-                );
-            }
+            } => self.execute_fp_mul_add(
+                frt,
+                fra,
+                frc,
+                frb,
+                FpMulAddControl {
+                    subtract_b: false,
+                    negate_result: false,
+                    single: false,
+                },
+                rc,
+            ),
             PpcInstr::Fmsub {
                 frt,
                 fra,
                 frc,
                 frb,
                 rc,
-            } => {
-                let (mut result, truncated, invalid) = self.fp_mul_add(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    true,
-                    false,
-                );
-                let adjusted = self.fp_adjusted_mul_add_result(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    FpMulAddControl {
-                        subtract_b: true,
-                        negate_result: false,
-                        single: false,
-                    },
-                    &mut result,
-                );
-                self.finish_ap_double_result_adjusted(
-                    frt, result, truncated, adjusted, invalid, rc,
-                );
-            }
+            } => self.execute_fp_mul_add(
+                frt,
+                fra,
+                frc,
+                frb,
+                FpMulAddControl {
+                    subtract_b: true,
+                    negate_result: false,
+                    single: false,
+                },
+                rc,
+            ),
             PpcInstr::Fnmadd {
                 frt,
                 fra,
                 frc,
                 frb,
                 rc,
-            } => {
-                let (mut result, truncated, invalid) = self.fp_mul_add(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    false,
-                    true,
-                );
-                let adjusted = self.fp_adjusted_mul_add_result(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    FpMulAddControl {
-                        subtract_b: false,
-                        negate_result: true,
-                        single: false,
-                    },
-                    &mut result,
-                );
-                self.finish_ap_double_result_adjusted(
-                    frt, result, truncated, adjusted, invalid, rc,
-                );
-            }
+            } => self.execute_fp_mul_add(
+                frt,
+                fra,
+                frc,
+                frb,
+                FpMulAddControl {
+                    subtract_b: false,
+                    negate_result: true,
+                    single: false,
+                },
+                rc,
+            ),
             PpcInstr::Fnmsub {
                 frt,
                 fra,
                 frc,
                 frb,
                 rc,
-            } => {
-                let (mut result, truncated, invalid) = self.fp_mul_add(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    true,
-                    true,
-                );
-                let adjusted = self.fp_adjusted_mul_add_result(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    FpMulAddControl {
-                        subtract_b: true,
-                        negate_result: true,
-                        single: false,
-                    },
-                    &mut result,
-                );
-                self.finish_ap_double_result_adjusted(
-                    frt, result, truncated, adjusted, invalid, rc,
-                );
-            }
+            } => self.execute_fp_mul_add(
+                frt,
+                fra,
+                frc,
+                frb,
+                FpMulAddControl {
+                    subtract_b: true,
+                    negate_result: true,
+                    single: false,
+                },
+                rc,
+            ),
             PpcInstr::Fmadds {
                 frt,
                 fra,
                 frc,
                 frb,
                 rc,
-            } => {
-                let (mut result, truncated, invalid) = self.fp_mul_add_single(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    false,
-                    false,
-                );
-                let adjusted = self.fp_adjusted_mul_add_result(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    FpMulAddControl {
-                        subtract_b: false,
-                        negate_result: false,
-                        single: true,
-                    },
-                    &mut result,
-                );
-                self.finish_ap_single_result_adjusted(
-                    frt, result, truncated, adjusted, invalid, rc,
-                );
-            }
+            } => self.execute_fp_mul_add(
+                frt,
+                fra,
+                frc,
+                frb,
+                FpMulAddControl {
+                    subtract_b: false,
+                    negate_result: false,
+                    single: true,
+                },
+                rc,
+            ),
             PpcInstr::Fmsubs {
                 frt,
                 fra,
                 frc,
                 frb,
                 rc,
-            } => {
-                let (mut result, truncated, invalid) = self.fp_mul_add_single(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    true,
-                    false,
-                );
-                let adjusted = self.fp_adjusted_mul_add_result(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    FpMulAddControl {
-                        subtract_b: true,
-                        negate_result: false,
-                        single: true,
-                    },
-                    &mut result,
-                );
-                self.finish_ap_single_result_adjusted(
-                    frt, result, truncated, adjusted, invalid, rc,
-                );
-            }
+            } => self.execute_fp_mul_add(
+                frt,
+                fra,
+                frc,
+                frb,
+                FpMulAddControl {
+                    subtract_b: true,
+                    negate_result: false,
+                    single: true,
+                },
+                rc,
+            ),
             PpcInstr::Fnmadds {
                 frt,
                 fra,
                 frc,
                 frb,
                 rc,
-            } => {
-                let (mut result, truncated, invalid) = self.fp_mul_add_single(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    false,
-                    true,
-                );
-                let adjusted = self.fp_adjusted_mul_add_result(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    FpMulAddControl {
-                        subtract_b: false,
-                        negate_result: true,
-                        single: true,
-                    },
-                    &mut result,
-                );
-                self.finish_ap_single_result_adjusted(
-                    frt, result, truncated, adjusted, invalid, rc,
-                );
-            }
+            } => self.execute_fp_mul_add(
+                frt,
+                fra,
+                frc,
+                frb,
+                FpMulAddControl {
+                    subtract_b: false,
+                    negate_result: true,
+                    single: true,
+                },
+                rc,
+            ),
             PpcInstr::Fnmsubs {
                 frt,
                 fra,
                 frc,
                 frb,
                 rc,
-            } => {
-                let (mut result, truncated, invalid) = self.fp_mul_add_single(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    true,
-                    true,
-                );
-                let adjusted = self.fp_adjusted_mul_add_result(
-                    self.fpr[fra as usize],
-                    self.fpr[frc as usize],
-                    self.fpr[frb as usize],
-                    FpMulAddControl {
-                        subtract_b: true,
-                        negate_result: true,
-                        single: true,
-                    },
-                    &mut result,
-                );
-                self.finish_ap_single_result_adjusted(
-                    frt, result, truncated, adjusted, invalid, rc,
-                );
-            }
+            } => self.execute_fp_mul_add(
+                frt,
+                fra,
+                frc,
+                frb,
+                FpMulAddControl {
+                    subtract_b: true,
+                    negate_result: true,
+                    single: true,
+                },
+                rc,
+            ),
             PpcInstr::Frsp { frt, frb, rc } => {
                 let bits = self.fpr[frb as usize];
                 if !self.try_fast_frsp(frt, bits, rc) {
@@ -6955,186 +6919,115 @@ impl PpcCpu {
                 self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfd { frs, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
+                let addr = self.d_form_ea(ra, d);
                 let bits = self.fpr[frs as usize];
-                if self
-                    .write_u64_be_observed(mem, write_observer, addr, bits)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u64_be_observed(m, w, a, bits)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfdu { frs, ra, d } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(i32::from(d) as u32);
+                let addr = self.update_form_ea(ra, d);
                 let bits = self.fpr[frs as usize];
-                if self
-                    .write_u64_be_observed(mem, write_observer, addr, bits)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u64_be_observed(m, w, a, bits),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lfsx { frt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                let bits32 = match mem.read_u32_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                let single = f32::from_bits(bits32);
-                self.fpr[frt as usize] = (single as f64).to_bits();
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_fpr_load(mem, instr_word, frt, addr, None, |m, a| {
+                        m.read_u32_be(a).map(|b| (f32::from_bits(b) as f64).to_bits())
+                    })
+                {
+                    return early;
+                }
             }
             PpcInstr::Lfsux { frt, ra, rb } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_indexed_ea(ra, rb);
+                if let Some(early) =
+                    self.step_fpr_load(mem, instr_word, frt, addr, Some(ra), |m, a| {
+                        m.read_u32_be(a).map(|b| (f32::from_bits(b) as f64).to_bits())
+                    })
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
-                let bits32 = match mem.read_u32_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                let single = f32::from_bits(bits32);
-                self.fpr[frt as usize] = (single as f64).to_bits();
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lfdx { frt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                let bits = match mem.read_u64_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.fpr[frt as usize] = bits;
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_fpr_load(mem, instr_word, frt, addr, None, PpcMemory::read_u64_be)
+                {
+                    return early;
+                }
             }
             PpcInstr::Lfdux { frt, ra, rb } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_indexed_ea(ra, rb);
+                if let Some(early) =
+                    self.step_fpr_load(mem, instr_word, frt, addr, Some(ra), PpcMemory::read_u64_be)
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
-                let bits = match mem.read_u64_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.fpr[frt as usize] = bits;
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfsx { frs, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
+                let addr = self.x_form_ea(ra, rb);
                 let bits32 = self.fp_single_bits(self.fpr[frs as usize]);
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, bits32)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u32_be_observed(m, w, a, bits32)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfsux { frs, ra, rb } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
+                let addr = self.update_indexed_ea(ra, rb);
                 let bits32 = self.fp_single_bits(self.fpr[frs as usize]);
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, bits32)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u32_be_observed(m, w, a, bits32),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfdx { frs, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
+                let addr = self.x_form_ea(ra, rb);
                 let bits = self.fpr[frs as usize];
-                if self
-                    .write_u64_be_observed(mem, write_observer, addr, bits)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u64_be_observed(m, w, a, bits)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfdux { frs, ra, rb } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
+                let addr = self.update_indexed_ea(ra, rb);
                 let bits = self.fpr[frs as usize];
-                if self
-                    .write_u64_be_observed(mem, write_observer, addr, bits)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u64_be_observed(m, w, a, bits),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stmw { rs, ra, d } => {
                 let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
@@ -7155,257 +7048,125 @@ impl PpcCpu {
                 self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Sth { rs, ra, d } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
+                let addr = self.d_form_ea(ra, d);
                 let value = (self.gpr[rs as usize] & 0xFFFF) as u16;
-                if self
-                    .write_u16_be_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u16_be_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             // X-form indexed memory ops. Effective address is
             // `(RA|0) + RB` (RA=0 means literal zero, just like
             // the D-form variants).
             PpcInstr::Lwzx { rt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                match mem.read_u32_be(addr) {
-                    Some(v) => self.gpr[rt as usize] = v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, PpcMemory::read_u32_be)
+                {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lwarx { rt, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
-                let value = match mem.read_u32_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = value;
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, PpcMemory::read_u32_be)
+                {
+                    return early;
+                }
                 self.reservation_addr = Some(addr);
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lwbrx { rt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                match mem.read_u32_be(addr) {
-                    Some(v) => self.gpr[rt as usize] = v.swap_bytes(),
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                        m.read_u32_be(a).map(u32::swap_bytes)
+                    })
+                {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lbzx { rt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                match mem.read_u8(addr) {
-                    Some(v) => self.gpr[rt as usize] = u32::from(v),
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                        m.read_u8(a).map(u32::from)
+                    })
+                {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lbzux { rt, ra, rb } => {
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_indexed_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), |m, a| {
+                        m.read_u8(a).map(u32::from)
+                    })
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
-                match mem.read_u8(addr) {
-                    Some(v) => self.gpr[rt as usize] = u32::from(v),
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lhbrx { rt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                match mem.read_u16_be(addr) {
-                    Some(v) => self.gpr[rt as usize] = u32::from(v.swap_bytes()),
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                        m.read_u16_be(a).map(|v| u32::from(v.swap_bytes()))
+                    })
+                {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lhzx { rt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                match mem.read_u16_be(addr) {
-                    Some(v) => self.gpr[rt as usize] = u32::from(v),
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                        m.read_u16_be(a).map(u32::from)
+                    })
+                {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lhzux { rt, ra, rb } => {
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_indexed_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), |m, a| {
+                        m.read_u16_be(a).map(u32::from)
+                    })
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
-                let value = match mem.read_u16_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = u32::from(value);
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stswi { rs, ra, nb } => {
                 // Store String Word Immediate. Symmetric of Lswi.
                 let n = if nb == 0 { 32u32 } else { u32::from(nb) };
                 let ea = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let mut current = u32::from(rs);
-                let mut i = 0u32;
-                while i < n {
-                    let shift = 24 - (i % 4) * 8;
-                    let byte = ((self.gpr[(current & 0x1F) as usize] >> shift) & 0xFF) as u8;
-                    if self
-                        .write_u8_observed(mem, write_observer, ea.wrapping_add(i), byte)
-                        .is_none()
-                    {
-                        return PpcStepResult::MemoryFault {
-                            addr: ea.wrapping_add(i),
-                            was_write: true,
-                        };
-                    }
-                    i += 1;
-                    if i.is_multiple_of(4) {
-                        current = current.wrapping_add(1);
-                    }
+                if let Some(early) = self.step_store_string(mem, write_observer, rs, ea, n) {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stswx { rs, ra, rb } => {
                 let n = self.xer & 0x7F;
                 let ea = self.x_form_ea(ra, rb);
-                let mut current = u32::from(rs);
-                let mut i = 0u32;
-                while i < n {
-                    let shift = 24 - (i % 4) * 8;
-                    let byte = ((self.gpr[(current & 0x1F) as usize] >> shift) & 0xFF) as u8;
-                    if self
-                        .write_u8_observed(mem, write_observer, ea.wrapping_add(i), byte)
-                        .is_none()
-                    {
-                        return PpcStepResult::MemoryFault {
-                            addr: ea.wrapping_add(i),
-                            was_write: true,
-                        };
-                    }
-                    i += 1;
-                    if i.is_multiple_of(4) {
-                        current = current.wrapping_add(1);
-                    }
+                if let Some(early) = self.step_store_string(mem, write_observer, rs, ea, n) {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lswi { rt, ra, nb } => {
                 // Load String Word Immediate. NB == 0 means 32.
-                // Pack NB bytes from EA into consecutive GPRs
-                // starting at RT, big-endian within each word,
-                // wrapping back to GPR0 after GPR31. Last word
-                // is right-padded with zeros.
                 let n = if nb == 0 { 32u32 } else { u32::from(nb) };
                 let ea = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let mut current = u32::from(rt);
-                let mut i = 0u32;
-                while i < n {
-                    if i.is_multiple_of(4) {
-                        // New register: clear before packing.
-                        self.gpr[(current & 0x1F) as usize] = 0;
-                    }
-                    let byte = match mem.read_u8(ea.wrapping_add(i)) {
-                        Some(b) => b,
-                        None => {
-                            return PpcStepResult::MemoryFault {
-                                addr: ea.wrapping_add(i),
-                                was_write: false,
-                            };
-                        }
-                    };
-                    let shift = 24 - (i % 4) * 8;
-                    self.gpr[(current & 0x1F) as usize] |= u32::from(byte) << shift;
-                    i += 1;
-                    if i.is_multiple_of(4) {
-                        current = current.wrapping_add(1);
-                    }
+                if let Some(early) = self.step_load_string(mem, rt, ea, n) {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lswx { rt, ra, rb } => {
                 let n = self.xer & 0x7F;
                 let ea = self.x_form_ea(ra, rb);
-                let mut current = u32::from(rt);
-                let mut i = 0u32;
-                while i < n {
-                    if i.is_multiple_of(4) {
-                        self.gpr[(current & 0x1F) as usize] = 0;
-                    }
-                    let byte = match mem.read_u8(ea.wrapping_add(i)) {
-                        Some(b) => b,
-                        None => {
-                            return PpcStepResult::MemoryFault {
-                                addr: ea.wrapping_add(i),
-                                was_write: false,
-                            };
-                        }
-                    };
-                    let shift = 24 - (i % 4) * 8;
-                    self.gpr[(current & 0x1F) as usize] |= u32::from(byte) << shift;
-                    i += 1;
-                    if i.is_multiple_of(4) {
-                        current = current.wrapping_add(1);
-                    }
+                if let Some(early) = self.step_load_string(mem, rt, ea, n) {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stwcx { rs, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
@@ -7427,248 +7188,156 @@ impl PpcCpu {
                 self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stwx { rs, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
+                let addr = self.x_form_ea(ra, rb);
                 let value = self.gpr[rs as usize];
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u32_be_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stwbrx { rs, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
+                let addr = self.x_form_ea(ra, rb);
                 let value = self.gpr[rs as usize].swap_bytes();
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u32_be_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stbx { rs, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
+                let addr = self.x_form_ea(ra, rb);
                 let value = (self.gpr[rs as usize] & 0xFF) as u8;
-                if self
-                    .write_u8_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u8_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stbux { rs, ra, rb } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
+                let addr = self.update_indexed_ea(ra, rb);
                 let value = (self.gpr[rs as usize] & 0xFF) as u8;
-                if self
-                    .write_u8_observed(mem, write_observer, addr, value)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u8_observed(m, w, a, value),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Sthx { rs, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
+                let addr = self.x_form_ea(ra, rb);
                 let value = (self.gpr[rs as usize] & 0xFFFF) as u16;
-                if self
-                    .write_u16_be_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u16_be_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Sthux { rs, ra, rb } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
+                let addr = self.update_indexed_ea(ra, rb);
                 let value = (self.gpr[rs as usize] & 0xFFFF) as u16;
-                if self
-                    .write_u16_be_observed(mem, write_observer, addr, value)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u16_be_observed(m, w, a, value),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Sthbrx { rs, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
+                let addr = self.x_form_ea(ra, rb);
                 let value = ((self.gpr[rs as usize] & 0xFFFF) as u16).swap_bytes();
-                if self
-                    .write_u16_be_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u16_be_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lhax { rt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                let value = match mem.read_u16_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                // Sign-extend halfword to 32 bits.
-                self.gpr[rt as usize] = (value as i16) as i32 as u32;
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                        m.read_u16_be(a).map(|v| (v as i16) as i32 as u32)
+                    })
+                {
+                    return early;
+                }
             }
             PpcInstr::Lwax { rt, ra, rb } => {
-                let base = if ra == 0 { 0 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(self.gpr[rb as usize]);
-                match mem.read_u32_be(addr) {
-                    Some(v) => self.gpr[rt as usize] = v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
+                let addr = self.x_form_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, PpcMemory::read_u32_be)
+                {
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lwaux { rt, ra, rb } => {
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_indexed_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), PpcMemory::read_u32_be)
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
-                match mem.read_u32_be(addr) {
-                    Some(v) => self.gpr[rt as usize] = v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lhaux { rt, ra, rb } => {
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_indexed_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), |m, a| {
+                        m.read_u16_be(a).map(|v| (v as i16) as i32 as u32)
+                    })
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
-                let value = match mem.read_u16_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = (value as i16) as i32 as u32;
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Lwzux { rt, ra, rb } => {
-                if ra == 0 || ra == rt {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
+                let addr = self.update_indexed_ea(ra, rb);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, Some(ra), PpcMemory::read_u32_be)
+                {
+                    return early;
                 }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
-                let value = match mem.read_u32_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = value;
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stwux { rs, ra, rb } => {
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let addr = self.gpr[ra as usize].wrapping_add(self.gpr[rb as usize]);
+                let addr = self.update_indexed_ea(ra, rb);
                 let value = self.gpr[rs as usize];
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, value)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u32_be_observed(m, w, a, value),
+                ) {
+                    return early;
                 }
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stfiwx { frs, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
                 let value = self.fpr[frs as usize] as u32;
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u32_be_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Mtspr { spr, rs } => {
                 let value = self.gpr[rs as usize];
@@ -7762,34 +7431,23 @@ impl PpcCpu {
             }
             PpcInstr::Lwz { rt, ra, d } => {
                 // RA=0 means literal 0 per ISA Book I §3.3.2.
-                let base = if ra == 0 { 0u32 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
-                let value = match mem.read_u32_be(addr) {
-                    Some(v) => v,
-                    None => {
-                        return PpcStepResult::MemoryFault {
-                            addr,
-                            was_write: false,
-                        };
-                    }
-                };
-                self.gpr[rt as usize] = value;
-                self.pc = self.pc.wrapping_add(4);
+                let addr = self.d_form_ea(ra, d);
+                if let Some(early) =
+                    self.step_gpr_load(mem, instr_word, rt, addr, None, PpcMemory::read_u32_be)
+                {
+                    return early;
+                }
             }
             PpcInstr::Stw { rs, ra, d } => {
-                let base = if ra == 0 { 0u32 } else { self.gpr[ra as usize] };
-                let addr = base.wrapping_add(i32::from(d) as u32);
+                let addr = self.d_form_ea(ra, d);
                 let value = self.gpr[rs as usize];
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, value)
-                    .is_none()
+                if let Some(early) =
+                    self.step_store(mem, write_observer, instr_word, addr, None, |c, m, w, a| {
+                        c.write_u32_be_observed(m, w, a, value)
+                    })
                 {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                    return early;
                 }
-                self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Addic { rt, ra, si } => {
                 let (result, ca) =
@@ -8141,29 +7799,18 @@ impl PpcCpu {
                 self.pc = self.pc.wrapping_add(4);
             }
             PpcInstr::Stwu { rs, ra, d } => {
-                // The "u"-form is invalid when RA = 0 per the spec
-                // (no base register to update).
-                if ra == 0 {
-                    return Self::illegal_instruction_result(
-                        instr_word,
-                        PpcIllegalInstructionReason::InvalidForm,
-                    );
-                }
-                let base = self.gpr[ra as usize];
-                let addr = base.wrapping_add(i32::from(d) as u32);
+                let addr = self.update_form_ea(ra, d);
                 let value = self.gpr[rs as usize];
-                if self
-                    .write_u32_be_observed(mem, write_observer, addr, value)
-                    .is_none()
-                {
-                    return PpcStepResult::MemoryFault {
-                        addr,
-                        was_write: true,
-                    };
+                if let Some(early) = self.step_store(
+                    mem,
+                    write_observer,
+                    instr_word,
+                    addr,
+                    Some(ra),
+                    |c, m, w, a| c.write_u32_be_observed(m, w, a, value),
+                ) {
+                    return early;
                 }
-                // Then update RA (atomic with the store per spec).
-                self.gpr[ra as usize] = addr;
-                self.pc = self.pc.wrapping_add(4);
             }
         }
         self.time_base = self.time_base.wrapping_add(1);
