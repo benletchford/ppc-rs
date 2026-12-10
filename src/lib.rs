@@ -4057,8 +4057,16 @@ impl PpcCpu {
         max_cycles: u64,
         halt_pc: u32,
     ) -> PpcRunResult {
-        let mut observer = PpcNoopFetchObserver;
-        self.run_with_fetch_observer(mem, max_cycles, halt_pc, &mut observer)
+        self.run_unobserved_loop::<M, _, _, false>(
+            mem,
+            max_cycles,
+            halt_pc,
+            0,
+            0,
+            |_, _, _, _| unreachable!(),
+            |_, _, _, _, _, _| None,
+            true,
+        )
     }
 
     /// Same as [`Self::run`], with an observer notified for every
@@ -4096,60 +4104,16 @@ impl PpcCpu {
         observer: &mut O,
         write_observer: &mut W,
     ) -> PpcRunResult {
-        let mut cycles = 0u64;
-        while cycles < max_cycles {
-            // Halt check happens BEFORE fetch so a guest that
-            // returns via `blr` to halt_pc terminates cleanly
-            // without trying to decode whatever happens to live
-            // at that address.
-            if self.pc == halt_pc {
-                return PpcRunResult::Halted {
-                    pc: self.pc,
-                    cycles,
-                };
-            }
-            let pc = self.pc;
-            if let Some(exception) =
-                Self::alignment_exception(pc, 4, PpcMemoryAccess::InstructionFetch)
-            {
-                return PpcRunResult::Exception {
-                    pc,
-                    exception,
-                    cycles,
-                };
-            }
-            let word = match mem.read_instruction_u32_be(pc) {
-                Some(w) => w,
-                None => {
-                    return PpcRunResult::FetchFault { pc, cycles };
-                }
-            };
-            observer.on_fetch_cpu(self, word);
-            match self.step_with_write_observer(mem, word, write_observer) {
-                PpcStepResult::Stepped => {
-                    cycles = cycles.saturating_add(1);
-                }
-                PpcStepResult::Unimplemented(error) => {
-                    return PpcRunResult::Unimplemented { pc, error, cycles };
-                }
-                PpcStepResult::MemoryFault { addr, was_write } => {
-                    return PpcRunResult::MemoryFault {
-                        pc,
-                        addr,
-                        was_write,
-                        cycles,
-                    };
-                }
-                PpcStepResult::Exception(exception) => {
-                    return PpcRunResult::Exception {
-                        pc,
-                        exception,
-                        cycles,
-                    };
-                }
-            }
-        }
-        PpcRunResult::CycleLimit { cycles }
+        self.run_observed_loop::<M, _, O, W, false>(
+            mem,
+            max_cycles,
+            halt_pc,
+            0,
+            0,
+            observer,
+            write_observer,
+            |_, _, _, _| unreachable!(),
+        )
     }
 
     #[inline]
@@ -4666,8 +4630,164 @@ impl PpcCpu {
         )
     }
 
+    #[inline]
+    fn complete_import_return_frame(&mut self, cycles: &mut u64) -> bool {
+        let Some(frame) = self.import_call_stack.last().copied() else {
+            return false;
+        };
+        if self.pc != frame.return_pc {
+            return false;
+        }
+        self.import_call_stack.pop();
+        match frame.return_gpr3 {
+            PpcNativeReturnGpr3::Preserve => {}
+            PpcNativeReturnGpr3::Mask(mask) => {
+                self.gpr[3] &= mask;
+            }
+            PpcNativeReturnGpr3::Set(value) => {
+                self.gpr[3] = value;
+            }
+            PpcNativeReturnGpr3::ZeroOrSet { zero, nonzero } => {
+                self.gpr[3] = if self.gpr[3] == 0 { zero } else { nonzero };
+            }
+            PpcNativeReturnGpr3::CrBit(bit_index) => {
+                self.gpr[3] = u32::from(self.cr_bit(bit_index));
+            }
+            PpcNativeReturnGpr3::XerCa => {
+                self.gpr[3] = u32::from(self.xer_ca());
+            }
+            PpcNativeReturnGpr3::XerOv => {
+                self.gpr[3] = u32::from(self.xer_ov());
+            }
+        }
+        self.gpr[2] = frame.restore_rtoc;
+        self.lr = frame.final_pc;
+        self.pc = frame.final_pc;
+        *cycles = cycles.saturating_add(1);
+        true
+    }
+
+    #[inline]
+    fn apply_import_action(
+        &mut self,
+        pc: u32,
+        action: PpcImportAction,
+        cycles: &mut u64,
+        max_cycles: u64,
+    ) -> Option<PpcRunResult> {
+        match action {
+            PpcImportAction::Return(value) => {
+                self.gpr[3] = value;
+                self.pc = self.lr;
+                *cycles = cycles.saturating_add(1);
+                None
+            }
+            PpcImportAction::ReturnPreserve => {
+                self.pc = self.lr;
+                *cycles = cycles.saturating_add(1);
+                None
+            }
+            PpcImportAction::ReturnPreserveWithExtraCycles(extra_cycles) => {
+                self.pc = self.lr;
+                *cycles = cycles.saturating_add(1).saturating_add(extra_cycles);
+                None
+            }
+            PpcImportAction::ReturnWithExtraCycles(value, extra_cycles) => {
+                self.gpr[3] = value;
+                self.pc = self.lr;
+                *cycles = cycles.saturating_add(1).saturating_add(extra_cycles);
+                None
+            }
+            PpcImportAction::Continue => {
+                *cycles = cycles.saturating_add(1);
+                None
+            }
+            PpcImportAction::Yield(yield_cycles) => Some(PpcRunResult::CycleLimit {
+                cycles: cycles.saturating_add(yield_cycles).min(max_cycles),
+            }),
+            PpcImportAction::CallNative {
+                entry,
+                rtoc,
+                return_pc,
+                final_pc,
+                restore_rtoc,
+                return_gpr3,
+            } => {
+                self.import_call_stack.push(PpcImportReturnFrame {
+                    return_pc,
+                    final_pc,
+                    restore_rtoc,
+                    return_gpr3,
+                });
+                self.pc = entry;
+                self.lr = return_pc;
+                self.gpr[2] = rtoc;
+                *cycles = cycles.saturating_add(1);
+                None
+            }
+            PpcImportAction::RaiseException(exception) => Some(PpcRunResult::Exception {
+                pc,
+                exception,
+                cycles: *cycles,
+            }),
+            PpcImportAction::Halt => Some(PpcRunResult::Halted {
+                pc,
+                cycles: *cycles,
+            }),
+        }
+    }
+
+    #[inline]
+    fn step_result_to_run_result(pc: u32, cycles: u64, result: PpcStepResult) -> PpcRunResult {
+        match result {
+            PpcStepResult::Stepped => unreachable!(),
+            PpcStepResult::Unimplemented(error) => {
+                PpcRunResult::Unimplemented { pc, error, cycles }
+            }
+            PpcStepResult::MemoryFault { addr, was_write } => PpcRunResult::MemoryFault {
+                pc,
+                addr,
+                was_write,
+                cycles,
+            },
+            PpcStepResult::Exception(exception) => PpcRunResult::Exception {
+                pc,
+                exception,
+                cycles,
+            },
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_with_imports_unobserved<M: PpcMemory + ?Sized, F, T>(
+        &mut self,
+        mem: &mut M,
+        max_cycles: u64,
+        halt_pc: u32,
+        trap_base: u32,
+        import_count: u32,
+        handler: F,
+        trace: T,
+        chain: bool,
+    ) -> PpcRunResult
+    where
+        F: FnMut(u64, u32, &mut PpcCpu, &mut M) -> PpcImportAction,
+        T: FnMut(&mut PpcCpu, &mut M, u64, u32, u32, u32) -> Option<u64>,
+    {
+        self.run_unobserved_loop::<M, F, T, true>(
+            mem,
+            max_cycles,
+            halt_pc,
+            trap_base,
+            import_count,
+            handler,
+            trace,
+            chain,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_unobserved_loop<M: PpcMemory + ?Sized, F, T, const IMPORTS: bool>(
         &mut self,
         mem: &mut M,
         max_cycles: u64,
@@ -4686,35 +4806,7 @@ impl PpcCpu {
     {
         let mut cycles = 0u64;
         while cycles < max_cycles {
-            if let Some(frame) = self.import_call_stack.last().copied()
-                && self.pc == frame.return_pc
-            {
-                self.import_call_stack.pop();
-                match frame.return_gpr3 {
-                    PpcNativeReturnGpr3::Preserve => {}
-                    PpcNativeReturnGpr3::Mask(mask) => {
-                        self.gpr[3] &= mask;
-                    }
-                    PpcNativeReturnGpr3::Set(value) => {
-                        self.gpr[3] = value;
-                    }
-                    PpcNativeReturnGpr3::ZeroOrSet { zero, nonzero } => {
-                        self.gpr[3] = if self.gpr[3] == 0 { zero } else { nonzero };
-                    }
-                    PpcNativeReturnGpr3::CrBit(bit_index) => {
-                        self.gpr[3] = u32::from(self.cr_bit(bit_index));
-                    }
-                    PpcNativeReturnGpr3::XerCa => {
-                        self.gpr[3] = u32::from(self.xer_ca());
-                    }
-                    PpcNativeReturnGpr3::XerOv => {
-                        self.gpr[3] = u32::from(self.xer_ov());
-                    }
-                }
-                self.gpr[2] = frame.restore_rtoc;
-                self.lr = frame.final_pc;
-                self.pc = frame.final_pc;
-                cycles = cycles.saturating_add(1);
+            if IMPORTS && self.complete_import_return_frame(&mut cycles) {
                 continue;
             }
             if self.pc == halt_pc {
@@ -4724,73 +4816,15 @@ impl PpcCpu {
                 };
             }
             let pc = self.pc;
-            if import_count > 0 && pc >= trap_base {
+            if IMPORTS && import_count > 0 && pc >= trap_base {
                 let off = pc.wrapping_sub(trap_base);
                 if (off >> 2) < import_count && (off & 0x3) == 0 {
-                    let index = off >> 2;
-                    match handler(cycles, index, self, mem) {
-                        PpcImportAction::Return(value) => {
-                            self.gpr[3] = value;
-                            self.pc = self.lr;
-                            cycles = cycles.saturating_add(1);
-                            continue;
-                        }
-                        PpcImportAction::ReturnPreserve => {
-                            self.pc = self.lr;
-                            cycles = cycles.saturating_add(1);
-                            continue;
-                        }
-                        PpcImportAction::ReturnPreserveWithExtraCycles(extra_cycles) => {
-                            self.pc = self.lr;
-                            cycles = cycles.saturating_add(1).saturating_add(extra_cycles);
-                            continue;
-                        }
-                        PpcImportAction::ReturnWithExtraCycles(value, extra_cycles) => {
-                            self.gpr[3] = value;
-                            self.pc = self.lr;
-                            cycles = cycles.saturating_add(1).saturating_add(extra_cycles);
-                            continue;
-                        }
-                        PpcImportAction::Continue => {
-                            cycles = cycles.saturating_add(1);
-                            continue;
-                        }
-                        PpcImportAction::Yield(yield_cycles) => {
-                            return PpcRunResult::CycleLimit {
-                                cycles: cycles.saturating_add(yield_cycles).min(max_cycles),
-                            };
-                        }
-                        PpcImportAction::CallNative {
-                            entry,
-                            rtoc,
-                            return_pc,
-                            final_pc,
-                            restore_rtoc,
-                            return_gpr3,
-                        } => {
-                            self.import_call_stack.push(PpcImportReturnFrame {
-                                return_pc,
-                                final_pc,
-                                restore_rtoc,
-                                return_gpr3,
-                            });
-                            self.pc = entry;
-                            self.lr = return_pc;
-                            self.gpr[2] = rtoc;
-                            cycles = cycles.saturating_add(1);
-                            continue;
-                        }
-                        PpcImportAction::RaiseException(exception) => {
-                            return PpcRunResult::Exception {
-                                pc,
-                                exception,
-                                cycles,
-                            };
-                        }
-                        PpcImportAction::Halt => {
-                            return PpcRunResult::Halted { pc, cycles };
-                        }
+                    let action = handler(cycles, off >> 2, self, mem);
+                    if let Some(stop) = self.apply_import_action(pc, action, &mut cycles, max_cycles)
+                    {
+                        return stop;
                     }
+                    continue;
                 }
             }
             if let Some(exception) =
@@ -4803,7 +4837,8 @@ impl PpcCpu {
                 };
             }
             let remaining = max_cycles.saturating_sub(cycles);
-            if self.import_call_stack.is_empty()
+            if IMPORTS
+                && self.import_call_stack.is_empty()
                 && let Some(completed) =
                     trace(self, mem, remaining, halt_pc, trap_base, import_count)
             {
@@ -4814,7 +4849,8 @@ impl PpcCpu {
                 cycles += completed;
                 continue;
             }
-            let accelerate_stub = import_count > 0
+            let accelerate_stub = IMPORTS
+                && import_count > 0
                 && (halt_pc & 3 != 0 || halt_pc.wrapping_sub(pc) >= 24)
                 && trap_base.wrapping_sub(pc) >= 24
                 && self.import_call_stack.is_empty();
@@ -4842,25 +4878,7 @@ impl PpcCpu {
                         result,
                     } => {
                         cycles = cycles.saturating_add(completed);
-                        return match result {
-                            PpcStepResult::Stepped => unreachable!(),
-                            PpcStepResult::Unimplemented(error) => {
-                                PpcRunResult::Unimplemented { pc, error, cycles }
-                            }
-                            PpcStepResult::MemoryFault { addr, was_write } => {
-                                PpcRunResult::MemoryFault {
-                                    pc,
-                                    addr,
-                                    was_write,
-                                    cycles,
-                                }
-                            }
-                            PpcStepResult::Exception(exception) => PpcRunResult::Exception {
-                                pc,
-                                exception,
-                                cycles,
-                            },
-                        };
+                        return Self::step_result_to_run_result(pc, cycles, result);
                     }
                 }
             }
@@ -4883,28 +4901,10 @@ impl PpcCpu {
             let step_result = self
                 .step_fast_unobserved(mem, word)
                 .unwrap_or_else(|| self.step(mem, word));
-            match step_result {
-                PpcStepResult::Stepped => {
-                    cycles = cycles.saturating_add(1);
-                }
-                PpcStepResult::Unimplemented(error) => {
-                    return PpcRunResult::Unimplemented { pc, error, cycles };
-                }
-                PpcStepResult::MemoryFault { addr, was_write } => {
-                    return PpcRunResult::MemoryFault {
-                        pc,
-                        addr,
-                        was_write,
-                        cycles,
-                    };
-                }
-                PpcStepResult::Exception(exception) => {
-                    return PpcRunResult::Exception {
-                        pc,
-                        exception,
-                        cycles,
-                    };
-                }
+            if matches!(step_result, PpcStepResult::Stepped) {
+                cycles = cycles.saturating_add(1);
+            } else {
+                return Self::step_result_to_run_result(pc, cycles, step_result);
             }
         }
         PpcRunResult::CycleLimit { cycles }
@@ -5310,6 +5310,39 @@ impl PpcCpu {
         import_count: u32,
         observer: &mut O,
         write_observer: &mut W,
+        handler: F,
+    ) -> PpcRunResult
+    where
+        F: FnMut(u64, u32, &mut PpcCpu, &mut M) -> PpcImportAction,
+    {
+        self.run_observed_loop::<M, F, O, W, true>(
+            mem,
+            max_cycles,
+            halt_pc,
+            trap_base,
+            import_count,
+            observer,
+            write_observer,
+            handler,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_observed_loop<
+        M: PpcMemory + ?Sized,
+        F,
+        O: PpcFetchObserver + ?Sized,
+        W: PpcMemoryWriteObserver + ?Sized,
+        const IMPORTS: bool,
+    >(
+        &mut self,
+        mem: &mut M,
+        max_cycles: u64,
+        halt_pc: u32,
+        trap_base: u32,
+        import_count: u32,
+        observer: &mut O,
+        write_observer: &mut W,
         mut handler: F,
     ) -> PpcRunResult
     where
@@ -5317,37 +5350,12 @@ impl PpcCpu {
     {
         let mut cycles = 0u64;
         while cycles < max_cycles {
-            if let Some(frame) = self.import_call_stack.last().copied()
-                && self.pc == frame.return_pc
-            {
-                self.import_call_stack.pop();
-                match frame.return_gpr3 {
-                    PpcNativeReturnGpr3::Preserve => {}
-                    PpcNativeReturnGpr3::Mask(mask) => {
-                        self.gpr[3] &= mask;
-                    }
-                    PpcNativeReturnGpr3::Set(value) => {
-                        self.gpr[3] = value;
-                    }
-                    PpcNativeReturnGpr3::ZeroOrSet { zero, nonzero } => {
-                        self.gpr[3] = if self.gpr[3] == 0 { zero } else { nonzero };
-                    }
-                    PpcNativeReturnGpr3::CrBit(bit_index) => {
-                        self.gpr[3] = u32::from(self.cr_bit(bit_index));
-                    }
-                    PpcNativeReturnGpr3::XerCa => {
-                        self.gpr[3] = u32::from(self.xer_ca());
-                    }
-                    PpcNativeReturnGpr3::XerOv => {
-                        self.gpr[3] = u32::from(self.xer_ov());
-                    }
-                }
-                self.gpr[2] = frame.restore_rtoc;
-                self.lr = frame.final_pc;
-                self.pc = frame.final_pc;
-                cycles = cycles.saturating_add(1);
+            if IMPORTS && self.complete_import_return_frame(&mut cycles) {
                 continue;
             }
+            // Halt check happens BEFORE fetch so a guest that returns via
+            // `blr` to halt_pc terminates cleanly without trying to decode
+            // whatever happens to live at that address.
             if self.pc == halt_pc {
                 return PpcRunResult::Halted {
                     pc: self.pc,
@@ -5355,75 +5363,17 @@ impl PpcCpu {
                 };
             }
             let pc = self.pc;
-            // Detect entry into the import-trap region. Each import
-            // gets a 4-byte slot, so the index is the slot number.
-            if import_count > 0 && pc >= trap_base {
+            // Detect entry into the import-trap region. Each import gets a
+            // 4-byte slot, so the index is the slot number.
+            if IMPORTS && import_count > 0 && pc >= trap_base {
                 let off = pc.wrapping_sub(trap_base);
                 if (off >> 2) < import_count && (off & 0x3) == 0 {
-                    let index = off >> 2;
-                    match handler(cycles, index, self, mem) {
-                        PpcImportAction::Return(value) => {
-                            self.gpr[3] = value;
-                            self.pc = self.lr;
-                            cycles = cycles.saturating_add(1);
-                            continue;
-                        }
-                        PpcImportAction::ReturnPreserve => {
-                            self.pc = self.lr;
-                            cycles = cycles.saturating_add(1);
-                            continue;
-                        }
-                        PpcImportAction::ReturnPreserveWithExtraCycles(extra_cycles) => {
-                            self.pc = self.lr;
-                            cycles = cycles.saturating_add(1).saturating_add(extra_cycles);
-                            continue;
-                        }
-                        PpcImportAction::ReturnWithExtraCycles(value, extra_cycles) => {
-                            self.gpr[3] = value;
-                            self.pc = self.lr;
-                            cycles = cycles.saturating_add(1).saturating_add(extra_cycles);
-                            continue;
-                        }
-                        PpcImportAction::Continue => {
-                            cycles = cycles.saturating_add(1);
-                            continue;
-                        }
-                        PpcImportAction::Yield(yield_cycles) => {
-                            return PpcRunResult::CycleLimit {
-                                cycles: cycles.saturating_add(yield_cycles).min(max_cycles),
-                            };
-                        }
-                        PpcImportAction::CallNative {
-                            entry,
-                            rtoc,
-                            return_pc,
-                            final_pc,
-                            restore_rtoc,
-                            return_gpr3,
-                        } => {
-                            self.import_call_stack.push(PpcImportReturnFrame {
-                                return_pc,
-                                final_pc,
-                                restore_rtoc,
-                                return_gpr3,
-                            });
-                            self.pc = entry;
-                            self.lr = return_pc;
-                            self.gpr[2] = rtoc;
-                            cycles = cycles.saturating_add(1);
-                            continue;
-                        }
-                        PpcImportAction::RaiseException(exception) => {
-                            return PpcRunResult::Exception {
-                                pc,
-                                exception,
-                                cycles,
-                            };
-                        }
-                        PpcImportAction::Halt => {
-                            return PpcRunResult::Halted { pc, cycles };
-                        }
+                    let action = handler(cycles, off >> 2, self, mem);
+                    if let Some(stop) = self.apply_import_action(pc, action, &mut cycles, max_cycles)
+                    {
+                        return stop;
                     }
+                    continue;
                 }
             }
             if let Some(exception) =
@@ -5442,28 +5392,11 @@ impl PpcCpu {
                 }
             };
             observer.on_fetch_cpu(self, word);
-            match self.step_with_write_observer(mem, word, write_observer) {
-                PpcStepResult::Stepped => {
-                    cycles = cycles.saturating_add(1);
-                }
-                PpcStepResult::Unimplemented(error) => {
-                    return PpcRunResult::Unimplemented { pc, error, cycles };
-                }
-                PpcStepResult::MemoryFault { addr, was_write } => {
-                    return PpcRunResult::MemoryFault {
-                        pc,
-                        addr,
-                        was_write,
-                        cycles,
-                    };
-                }
-                PpcStepResult::Exception(exception) => {
-                    return PpcRunResult::Exception {
-                        pc,
-                        exception,
-                        cycles,
-                    };
-                }
+            let step_result = self.step_with_write_observer(mem, word, write_observer);
+            if matches!(step_result, PpcStepResult::Stepped) {
+                cycles = cycles.saturating_add(1);
+            } else {
+                return Self::step_result_to_run_result(pc, cycles, step_result);
             }
         }
         PpcRunResult::CycleLimit { cycles }
@@ -5524,28 +5457,11 @@ impl PpcCpu {
                     return PpcRunResult::FetchFault { pc, cycles };
                 }
             };
-            match self.step(mem, word) {
-                PpcStepResult::Stepped => {
-                    cycles = cycles.saturating_add(1);
-                }
-                PpcStepResult::Unimplemented(error) => {
-                    return PpcRunResult::Unimplemented { pc, error, cycles };
-                }
-                PpcStepResult::MemoryFault { addr, was_write } => {
-                    return PpcRunResult::MemoryFault {
-                        pc,
-                        addr,
-                        was_write,
-                        cycles,
-                    };
-                }
-                PpcStepResult::Exception(exception) => {
-                    return PpcRunResult::Exception {
-                        pc,
-                        exception,
-                        cycles,
-                    };
-                }
+            let step_result = self.step(mem, word);
+            if matches!(step_result, PpcStepResult::Stepped) {
+                cycles = cycles.saturating_add(1);
+            } else {
+                return Self::step_result_to_run_result(pc, cycles, step_result);
             }
         }
         PpcRunResult::CycleLimit { cycles }
