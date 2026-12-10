@@ -1549,3 +1549,149 @@ fn fp_load_store_helpers_check_msr_fp_available() {
         assert_eq!(run(true), expected, "{name}: JIT must match interpreter");
     }
 }
+
+#[test]
+fn fp_and_malformed_parity_across_step_blocks_and_jit() {
+    const CODE: u32 = 0x1000;
+    const BLR: u32 = 0x4e80_0020;
+
+    // 1. Valid FP cases where `step_fast_unobserved_inner` and the old JIT
+    // helpers previously diverged from canonical `PpcCpu::step`:
+    //   - `fcmpo`/`fcmpu` NaN FPSCR flags (`VXSNAN`, `VXVC`, `VX`, `FX`)
+    //   - `fadds`/`fsubs`/`fmuls` under round-toward--inf (`FPSCR[RN] = 3`)
+    //   - `fmr` leaving pre-existing `FPSCR[FPRF]` untouched
+    let qnan = 0x7ff8_0000_0000_0000u64;
+    let snan = 0x7ff0_0000_0000_0001u64;
+    let one = 1.0f64.to_bits();
+    let third = f64::from(1.0f32 / 3.0f32).to_bits();
+    let fcmpo_cr2 = (63 << 26) | (2 << 23) | (1 << 16) | (2 << 11) | (32 << 1);
+    let fcmpu_cr2 = (63 << 26) | (2 << 23) | (1 << 16) | (2 << 11);
+    let fadds = (59 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (21 << 1);
+    let fsubs = (59 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (20 << 1);
+    let fmuls = (59 << 26) | (3 << 21) | (1 << 16) | (2 << 6) | (25 << 1);
+    let fmr = (63 << 26) | (3 << 21) | (1 << 11) | (72 << 1);
+
+    let fp_cases: [(&str, u32, u64, u64, u32); 7] = [
+        ("fcmpo qnan", fcmpo_cr2, qnan, one, 0),
+        ("fcmpo snan", fcmpo_cr2, snan, one, 0),
+        ("fcmpu snan", fcmpu_cr2, snan, one, 0),
+        ("fadds rn=-inf", fadds, one, third, 3),
+        ("fsubs rn=-inf", fsubs, one, third, 3),
+        ("fmuls rn=-inf", fmuls, third, third, 3),
+        ("fmr preserves fprf", fmr, one, 0, 0x0001_5000),
+    ];
+
+    for (name, word, f1, f2, init_fpscr) in fp_cases {
+        let init_cpu = |jit: bool| {
+            let mut cpu = PpcCpu::new();
+            cpu.pc = CODE;
+            cpu.lr = 0;
+            cpu.fpr[1] = f1;
+            cpu.fpr[2] = f2;
+            cpu.fpscr = init_fpscr;
+            if jit {
+                cpu.enable_jit(PpcJitConfig {
+                    threshold: 1,
+                    background: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            cpu
+        };
+
+        let mut mem = PpcSectionMem::new();
+        mem.add_readonly_region(
+            CODE,
+            [word, BLR].into_iter().flat_map(u32::to_be_bytes).collect(),
+        );
+
+        let mut step_cpu = init_cpu(false);
+        assert_eq!(step_cpu.step(&mut mem, word), ppc::PpcStepResult::Stepped, "{name}");
+        assert_eq!(step_cpu.step(&mut mem, BLR), ppc::PpcStepResult::Stepped, "{name}");
+        let expected = (
+            step_cpu.pc,
+            step_cpu.cr,
+            step_cpu.fpscr,
+            step_cpu.fpr[3],
+            step_cpu.time_base(),
+        );
+
+        for jit in [false, true] {
+            let mut cpu = init_cpu(jit);
+            for _ in 0..2 {
+                cpu.pc = CODE;
+                cpu.lr = 0;
+                cpu.fpr[1] = f1;
+                cpu.fpr[2] = f2;
+                cpu.fpr[3] = 0;
+                cpu.cr = 0;
+                cpu.fpscr = init_fpscr;
+                cpu.set_time_base(0);
+                let result = cpu.run_with_imports(&mut mem, 10, 0, 0, 0, |_, _, _| unreachable!());
+                assert_eq!(result, PpcRunResult::Halted { pc: 0, cycles: 2 }, "{name} jit={jit}");
+                assert_eq!(
+                    (cpu.pc, cpu.cr, cpu.fpscr, cpu.fpr[3], cpu.time_base()),
+                    expected,
+                    "{name} jit={jit}"
+                );
+            }
+            if jit {
+                assert!(cpu.jit_stats().block_runs > 0, "{name}: expected native block run");
+            }
+        }
+        if name == "fcmpo qnan" {
+            // Confirm `VXVC` (bit 12 in PPC MSB=0 -> 1 << 19) is actually set.
+            assert_ne!(expected.2 & (1 << 19), 0, "{name}: expected VXVC set");
+        }
+        if name == "fmr preserves fprf" {
+            assert_eq!(expected.2, init_fpscr, "{name}: FPRF must be unchanged");
+        }
+    }
+
+    // 2. Malformed reserved-bit encodings must raise `IllegalInstruction` in
+    // `step`, cached basic blocks, and JIT alike.
+    let malformed_cases: [(&str, u32); 5] = [
+        ("fmr nonzero fra", (63 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (72 << 1)),
+        ("fcmpu rc=1", (63 << 26) | (1 << 16) | (2 << 11) | 1),
+        ("fcmpo reserved rt", (63 << 26) | (1 << 21) | (1 << 16) | (2 << 11) | (32 << 1)),
+        ("cmp reserved bit", (31 << 26) | (2 << 21) | (3 << 16) | (4 << 11)),
+        ("cntlzw nonzero rb", (31 << 26) | (3 << 21) | (4 << 16) | (1 << 11) | (26 << 1)),
+    ];
+    for (name, word) in malformed_cases {
+        let mut mem = PpcSectionMem::new();
+        mem.add_readonly_region(CODE, word.to_be_bytes().to_vec());
+
+        let mut step_cpu = PpcCpu::new();
+        step_cpu.pc = CODE;
+        let expected_exception = match step_cpu.step(&mut mem, word) {
+            ppc::PpcStepResult::Exception(exc) => exc,
+            other => panic!("{name}: expected exception from step(), got {other:?}"),
+        };
+
+        for jit in [false, true] {
+            let mut cpu = PpcCpu::new();
+            if jit {
+                cpu.enable_jit(PpcJitConfig {
+                    threshold: 1,
+                    background: false,
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            for _ in 0..2 {
+                cpu.pc = CODE;
+                let result = cpu.run_with_imports(&mut mem, 10, 0, 0, 0, |_, _, _| unreachable!());
+                assert_eq!(
+                    result,
+                    PpcRunResult::Exception {
+                        pc: CODE,
+                        exception: expected_exception,
+                        cycles: 0,
+                    },
+                    "{name} jit={jit}"
+                );
+            }
+        }
+    }
+}
