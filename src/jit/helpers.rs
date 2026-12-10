@@ -294,9 +294,16 @@ macro_rules! fp_helper {
         /// Floating-point load/store; the FPR is read or written in place.
         pub(super) extern "C" fn $name(ctx: *mut JitCtx, $ea: u32, $fr: u32, pc: u32) -> u64 {
             guard(ctx, Some(pc), |ctx| {
-                ctx.called_memory = 1;
                 // SAFETY: see `step`.
                 let ($cpu, $mem) = unsafe { (&mut *ctx.cpu, &mut *ctx.mem) };
+                if !$cpu.msr_fp_available() {
+                    return stop(
+                        ctx,
+                        pc,
+                        PpcStepResult::Exception(PpcException::FloatingPointUnavailable),
+                    );
+                }
+                ctx.called_memory = 1;
                 if misaligned($cpu, $ea, $size) {
                     return alignment(ctx, pc, $ea, $size, PpcMemoryAccess::$access);
                 }

@@ -1426,3 +1426,126 @@ fn word_copy_blocks_compile_and_join_hot_regions() {
     assert_eq!(expected.3, Some(73));
     assert_eq!(run(true), expected);
 }
+
+#[test]
+fn fp_load_store_helpers_check_msr_fp_available() {
+    use ppc::{PpcException, PpcMemory};
+    const CODE: u32 = 0x1000;
+    const DATA: u32 = 0x2000;
+    // Cover all four FP load/store helpers (`lfs`, `lfd`, `stfs`, `stfd`) in
+    // both plain and update forms, including a misaligned address under Trap
+    // policy where `FloatingPointUnavailable` must take precedence over
+    // `Alignment`.
+    let cases = [
+        ("lfs", d_form(48, 1, 5, 0), 0u32),
+        ("lfsu", d_form(49, 1, 5, 8), 0u32),
+        ("lfd", d_form(50, 1, 5, 0), 0u32),
+        ("lfdu", d_form(51, 1, 5, 8), 0u32),
+        ("stfs", d_form(52, 1, 5, 0), 0u32),
+        ("stfsu", d_form(53, 1, 5, 8), 0u32),
+        ("stfd", d_form(54, 1, 5, 0), 0u32),
+        ("stfdu", d_form(55, 1, 5, 8), 0u32),
+        ("lfs_misaligned", d_form(48, 1, 5, 1), 0u32),
+        ("stfd_misaligned", d_form(54, 1, 5, 3), 0u32),
+    ];
+
+    for (name, instr, _) in cases {
+        let words = [
+            instr,
+            0x4e80_0020, // blr -> halt_pc = 0
+        ];
+        let run = |jit| {
+            let mut memory = PpcSectionMem::new();
+            memory
+                .add_readonly_region(CODE, words.into_iter().flat_map(u32::to_be_bytes).collect());
+            let mut data = vec![0x5Au8; 64];
+            data[0..8].copy_from_slice(&3.5f64.to_bits().to_be_bytes());
+            data[8..16].copy_from_slice(&7.25f64.to_bits().to_be_bytes());
+            memory.add_region(DATA, data);
+
+            let mut cpu = PpcCpu::new();
+            cpu.alignment_policy = PpcAlignmentPolicy::Trap;
+            if jit {
+                cpu.enable_jit(PpcJitConfig {
+                    threshold: 1,
+                    hot_threshold: 4,
+                    background: false,
+                    verify: true,
+                    jitdump: false,
+                })
+                .unwrap();
+            }
+
+            // Warm the block twice with MSR[FP] enabled so the JIT compiles
+            // and runs it before MSR[FP] is cleared.
+            if name.ends_with("misaligned") {
+                cpu.alignment_policy = PpcAlignmentPolicy::EmulateData;
+            }
+            for _ in 0..2 {
+                cpu.pc = CODE;
+                cpu.lr = 0;
+                cpu.gpr[5] = DATA;
+                cpu.fpr[1] = 1.25f64.to_bits();
+                cpu.set_msr_fp_available(true);
+                let _ = cpu.run_with_imports(&mut memory, 16, 0, 0, 0, |_, _, _| unreachable!());
+            }
+            if jit {
+                assert!(cpu.jit_stats().blocks_compiled >= 1, "{name}: not compiled");
+            }
+            cpu.alignment_policy = PpcAlignmentPolicy::Trap;
+
+            // Now reset observable state, disable MSR[FP], and execute the
+            // compiled block.
+            let sentinel_fpr = 9.5f64.to_bits();
+            memory.write_u64_be(DATA, 0x1122_3344_5566_7788);
+            memory.write_u64_be(DATA + 8, 0x8877_6655_4433_2211);
+            cpu.pc = CODE;
+            cpu.lr = 0;
+            cpu.gpr[5] = DATA;
+            cpu.fpr[1] = sentinel_fpr;
+            cpu.set_msr_fp_available(false);
+
+            let result = cpu.run_with_imports(&mut memory, 16, 0, 0, 0, |_, _, _| unreachable!());
+            (
+                result,
+                cpu.pc,
+                cpu.gpr[5],
+                cpu.fpr[1],
+                memory.read_u64_be(DATA),
+                memory.read_u64_be(DATA + 8),
+            )
+        };
+
+        let expected = run(false);
+        assert_eq!(
+            expected.0,
+            PpcRunResult::Exception {
+                pc: CODE,
+                exception: PpcException::FloatingPointUnavailable,
+                cycles: 0,
+            },
+            "{name}: interpreter must raise FloatingPointUnavailable"
+        );
+        assert_eq!(
+            expected.1, CODE,
+            "{name}: pc must stay at faulting instruction"
+        );
+        assert_eq!(expected.2, DATA, "{name}: gpr[ra] must not update on fault");
+        assert_eq!(
+            expected.3,
+            9.5f64.to_bits(),
+            "{name}: fpr must not change on fault"
+        );
+        assert_eq!(
+            expected.4,
+            Some(0x1122_3344_5566_7788),
+            "{name}: RAM[0..8] must not change"
+        );
+        assert_eq!(
+            expected.5,
+            Some(0x8877_6655_4433_2211),
+            "{name}: RAM[8..16] must not change"
+        );
+        assert_eq!(run(true), expected, "{name}: JIT must match interpreter");
+    }
+}
