@@ -4820,7 +4820,8 @@ impl PpcCpu {
                 let off = pc.wrapping_sub(trap_base);
                 if (off >> 2) < import_count && (off & 0x3) == 0 {
                     let action = handler(cycles, off >> 2, self, mem);
-                    if let Some(stop) = self.apply_import_action(pc, action, &mut cycles, max_cycles)
+                    if let Some(stop) =
+                        self.apply_import_action(pc, action, &mut cycles, max_cycles)
                     {
                         return stop;
                     }
@@ -5369,7 +5370,8 @@ impl PpcCpu {
                 let off = pc.wrapping_sub(trap_base);
                 if (off >> 2) < import_count && (off & 0x3) == 0 {
                     let action = handler(cycles, off >> 2, self, mem);
-                    if let Some(stop) = self.apply_import_action(pc, action, &mut cycles, max_cycles)
+                    if let Some(stop) =
+                        self.apply_import_action(pc, action, &mut cycles, max_cycles)
                     {
                         return stop;
                     }
