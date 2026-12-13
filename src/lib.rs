@@ -3003,15 +3003,17 @@ impl PpcCpu {
         // Swap the cache Vec out (3 words, zero allocation) so we can borrow
         // the cached block slice directly across `&mut self` step execution.
         let cache = std::mem::take(&mut self.basic_block_cache);
-        let run_result = match cache.get(cache_index).and_then(Option::as_ref) {
-            Some(entry) => Some(self.execute_decoded_block(
-                mem,
-                &entry.words[..limit],
-                &entry.decoded[..limit],
-                &mut write_observer,
-            )),
-            None => None,
-        };
+        let run_result = cache
+            .get(cache_index)
+            .and_then(Option::as_ref)
+            .map(|entry| {
+                self.execute_decoded_block(
+                    mem,
+                    &entry.words[..limit],
+                    &entry.decoded[..limit],
+                    &mut write_observer,
+                )
+            });
         self.basic_block_cache = cache;
         run_result
     }
@@ -4218,8 +4220,7 @@ impl PpcCpu {
             };
             match self.step_decoded_inline(
                 mem,
-                instr_word,
-                decoded,
+                (instr_word, decoded),
                 write_observer,
                 fp_available,
                 trap_alignment,
@@ -4246,8 +4247,7 @@ impl PpcCpu {
     fn step_decoded_inline<M: PpcMemory + ?Sized, W: PpcMemoryWriteObserver + ?Sized>(
         &mut self,
         mem: &mut M,
-        instr_word: u32,
-        decoded: PpcInstr,
+        (instr_word, decoded): (u32, PpcInstr),
         write_observer: &mut W,
         fp_available: bool,
         trap_alignment: bool,
