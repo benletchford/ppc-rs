@@ -6191,21 +6191,17 @@ impl PpcCpu {
             }
             PpcInstr::Lbz { rt, ra, d } => {
                 let addr = self.d_form_ea(ra, d);
-                if let Some(early) =
-                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
-                        m.read_u8(a).map(u32::from)
-                    })
-                {
+                if let Some(early) = self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                    m.read_u8(a).map(u32::from)
+                }) {
                     return early;
                 }
             }
             PpcInstr::Lhz { rt, ra, d } => {
                 let addr = self.d_form_ea(ra, d);
-                if let Some(early) =
-                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
-                        m.read_u16_be(a).map(u32::from)
-                    })
-                {
+                if let Some(early) = self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                    m.read_u16_be(a).map(u32::from)
+                }) {
                     return early;
                 }
             }
@@ -6283,11 +6279,9 @@ impl PpcCpu {
             }
             PpcInstr::Lha { rt, ra, d } => {
                 let addr = self.d_form_ea(ra, d);
-                if let Some(early) =
-                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
-                        m.read_u16_be(a).map(|v| (v as i16) as i32 as u32)
-                    })
-                {
+                if let Some(early) = self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                    m.read_u16_be(a).map(|v| (v as i16) as i32 as u32)
+                }) {
                     return early;
                 }
             }
@@ -6331,11 +6325,10 @@ impl PpcCpu {
             }
             PpcInstr::Lfs { frt, ra, d } => {
                 let addr = self.d_form_ea(ra, d);
-                if let Some(early) =
-                    self.step_fpr_load(mem, instr_word, frt, addr, None, |m, a| {
-                        m.read_u32_be(a).map(|b| (f32::from_bits(b) as f64).to_bits())
-                    })
-                {
+                if let Some(early) = self.step_fpr_load(mem, instr_word, frt, addr, None, |m, a| {
+                    m.read_u32_be(a)
+                        .map(|b| (f32::from_bits(b) as f64).to_bits())
+                }) {
                     return early;
                 }
             }
@@ -6343,7 +6336,8 @@ impl PpcCpu {
                 let addr = self.update_form_ea(ra, d);
                 if let Some(early) =
                     self.step_fpr_load(mem, instr_word, frt, addr, Some(ra), |m, a| {
-                        m.read_u32_be(a).map(|b| (f32::from_bits(b) as f64).to_bits())
+                        m.read_u32_be(a)
+                            .map(|b| (f32::from_bits(b) as f64).to_bits())
                     })
                 {
                     return early;
@@ -6945,11 +6939,10 @@ impl PpcCpu {
             }
             PpcInstr::Lfsx { frt, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
-                if let Some(early) =
-                    self.step_fpr_load(mem, instr_word, frt, addr, None, |m, a| {
-                        m.read_u32_be(a).map(|b| (f32::from_bits(b) as f64).to_bits())
-                    })
-                {
+                if let Some(early) = self.step_fpr_load(mem, instr_word, frt, addr, None, |m, a| {
+                    m.read_u32_be(a)
+                        .map(|b| (f32::from_bits(b) as f64).to_bits())
+                }) {
                     return early;
                 }
             }
@@ -6957,7 +6950,8 @@ impl PpcCpu {
                 let addr = self.update_indexed_ea(ra, rb);
                 if let Some(early) =
                     self.step_fpr_load(mem, instr_word, frt, addr, Some(ra), |m, a| {
-                        m.read_u32_be(a).map(|b| (f32::from_bits(b) as f64).to_bits())
+                        m.read_u32_be(a)
+                            .map(|b| (f32::from_bits(b) as f64).to_bits())
                     })
                 {
                     return early;
@@ -7080,21 +7074,17 @@ impl PpcCpu {
             }
             PpcInstr::Lwbrx { rt, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
-                if let Some(early) =
-                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
-                        m.read_u32_be(a).map(u32::swap_bytes)
-                    })
-                {
+                if let Some(early) = self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                    m.read_u32_be(a).map(u32::swap_bytes)
+                }) {
                     return early;
                 }
             }
             PpcInstr::Lbzx { rt, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
-                if let Some(early) =
-                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
-                        m.read_u8(a).map(u32::from)
-                    })
-                {
+                if let Some(early) = self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                    m.read_u8(a).map(u32::from)
+                }) {
                     return early;
                 }
             }
@@ -7110,21 +7100,17 @@ impl PpcCpu {
             }
             PpcInstr::Lhbrx { rt, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
-                if let Some(early) =
-                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
-                        m.read_u16_be(a).map(|v| u32::from(v.swap_bytes()))
-                    })
-                {
+                if let Some(early) = self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                    m.read_u16_be(a).map(|v| u32::from(v.swap_bytes()))
+                }) {
                     return early;
                 }
             }
             PpcInstr::Lhzx { rt, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
-                if let Some(early) =
-                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
-                        m.read_u16_be(a).map(u32::from)
-                    })
-                {
+                if let Some(early) = self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                    m.read_u16_be(a).map(u32::from)
+                }) {
                     return early;
                 }
             }
@@ -7272,11 +7258,9 @@ impl PpcCpu {
             }
             PpcInstr::Lhax { rt, ra, rb } => {
                 let addr = self.x_form_ea(ra, rb);
-                if let Some(early) =
-                    self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
-                        m.read_u16_be(a).map(|v| (v as i16) as i32 as u32)
-                    })
-                {
+                if let Some(early) = self.step_gpr_load(mem, instr_word, rt, addr, None, |m, a| {
+                    m.read_u16_be(a).map(|v| (v as i16) as i32 as u32)
+                }) {
                     return early;
                 }
             }
