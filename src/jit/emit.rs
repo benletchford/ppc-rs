@@ -955,14 +955,32 @@ impl Emitter<'_, '_> {
                 self.set(rt, value);
                 self.set_ca(carry);
             }
-            PpcInstr::Add { rt, ra, rb, oe: false, rc } => {
+            PpcInstr::Add {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let value = self.b.ins().iadd(a, b);
                 self.set(rt, value);
                 self.record(rc, value);
             }
-            PpcInstr::Addc { rt, ra, rb, oe: false, rc }
-            | PpcInstr::Adde { rt, ra, rb, oe: false, rc } => {
+            PpcInstr::Addc {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            }
+            | PpcInstr::Adde {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let sum = self.b.ins().iadd(a, b);
                 let carry1 = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, a);
@@ -980,25 +998,48 @@ impl Emitter<'_, '_> {
                 self.set_ca(carry);
                 self.record(rc, value);
             }
-            PpcInstr::Subf { rt, ra, rb, oe: false, rc } => {
+            PpcInstr::Subf {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let value = self.b.ins().isub(b, a);
                 self.set(rt, value);
                 self.record(rc, value);
             }
-            PpcInstr::Neg { rt, ra, oe: false, rc } => {
+            PpcInstr::Neg {
+                rt,
+                ra,
+                oe: false,
+                rc,
+            } => {
                 let a = self.get(ra);
                 let value = self.b.ins().ineg(a);
                 self.set(rt, value);
                 self.record(rc, value);
             }
-            PpcInstr::Mullw { rt, ra, rb, oe: false, rc } => {
+            PpcInstr::Mullw {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let value = self.b.ins().imul(a, b);
                 self.set(rt, value);
                 self.record(rc, value);
             }
-            PpcInstr::Divw { rt, ra, rb, oe: false, rc } => {
+            PpcInstr::Divw {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            } => {
                 let (a, b) = (self.get(ra), self.get(rb));
                 let zero_divisor = self.b.ins().icmp_imm(IntCC::Equal, b, 0);
                 let min = self.b.ins().icmp_imm(IntCC::Equal, a, i64::from(i32::MIN));
@@ -1158,7 +1199,18 @@ impl Emitter<'_, '_> {
                 self.set(ra, value);
                 self.record(rc, value);
             }
-            PpcInstr::Cmp { bf, l: false, ra, rb } | PpcInstr::Cmpl { bf, l: false, ra, rb } => {
+            PpcInstr::Cmp {
+                bf,
+                l: false,
+                ra,
+                rb,
+            }
+            | PpcInstr::Cmpl {
+                bf,
+                l: false,
+                ra,
+                rb,
+            } => {
                 let (signed_lt, signed_gt) = if matches!(instr, PpcInstr::Cmp { .. }) {
                     (IntCC::SignedLessThan, IntCC::SignedGreaterThan)
                 } else {
@@ -1170,7 +1222,12 @@ impl Emitter<'_, '_> {
                 let nibble = self.compare_nibble(lt, gt);
                 self.set_cr_field(bf, nibble);
             }
-            PpcInstr::Cmpi { bf, l: false, ra, si } => {
+            PpcInstr::Cmpi {
+                bf,
+                l: false,
+                ra,
+                si,
+            } => {
                 let a = self.get(ra);
                 let lt = self
                     .b
@@ -1183,7 +1240,12 @@ impl Emitter<'_, '_> {
                 let nibble = self.compare_nibble(lt, gt);
                 self.set_cr_field(bf, nibble);
             }
-            PpcInstr::Cmpli { bf, l: false, ra, ui } => {
+            PpcInstr::Cmpli {
+                bf,
+                l: false,
+                ra,
+                ui,
+            } => {
                 let a = self.get(ra);
                 let lt = self
                     .b
