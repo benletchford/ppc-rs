@@ -4189,10 +4189,7 @@ impl PpcCpu {
         None
     }
 
-    fn execute_decoded_block<
-        M: PpcMemory + ?Sized,
-        W: PpcMemoryWriteObserver + ?Sized,
-    >(
+    fn execute_decoded_block<M: PpcMemory + ?Sized, W: PpcMemoryWriteObserver + ?Sized>(
         &mut self,
         mem: &mut M,
         words: &[u32],
@@ -4246,10 +4243,7 @@ impl PpcCpu {
     }
 
     #[inline(always)]
-    fn step_decoded_inline<
-        M: PpcMemory + ?Sized,
-        W: PpcMemoryWriteObserver + ?Sized,
-    >(
+    fn step_decoded_inline<M: PpcMemory + ?Sized, W: PpcMemoryWriteObserver + ?Sized>(
         &mut self,
         mem: &mut M,
         instr_word: u32,

@@ -1646,8 +1646,16 @@ fn fp_and_malformed_parity_across_step_blocks_and_jit() {
         );
 
         let mut step_cpu = init_cpu(false);
-        assert_eq!(step_cpu.step(&mut mem, word), ppc::PpcStepResult::Stepped, "{name}");
-        assert_eq!(step_cpu.step(&mut mem, BLR), ppc::PpcStepResult::Stepped, "{name}");
+        assert_eq!(
+            step_cpu.step(&mut mem, word),
+            ppc::PpcStepResult::Stepped,
+            "{name}"
+        );
+        assert_eq!(
+            step_cpu.step(&mut mem, BLR),
+            ppc::PpcStepResult::Stepped,
+            "{name}"
+        );
         let expected = (
             step_cpu.pc,
             step_cpu.cr,
@@ -1668,7 +1676,11 @@ fn fp_and_malformed_parity_across_step_blocks_and_jit() {
                 cpu.fpscr = init_fpscr;
                 cpu.set_time_base(0);
                 let result = cpu.run_with_imports(&mut mem, 10, 0, 0, 0, |_, _, _| unreachable!());
-                assert_eq!(result, PpcRunResult::Halted { pc: 0, cycles: 2 }, "{name} jit={jit}");
+                assert_eq!(
+                    result,
+                    PpcRunResult::Halted { pc: 0, cycles: 2 },
+                    "{name} jit={jit}"
+                );
                 assert_eq!(
                     (cpu.pc, cpu.cr, cpu.fpscr, cpu.fpr[3], cpu.time_base()),
                     expected,
@@ -1676,7 +1688,10 @@ fn fp_and_malformed_parity_across_step_blocks_and_jit() {
                 );
             }
             if jit {
-                assert!(cpu.jit_stats().block_runs > 0, "{name}: expected native block run");
+                assert!(
+                    cpu.jit_stats().block_runs > 0,
+                    "{name}: expected native block run"
+                );
             }
         }
         if name == "fcmpo qnan" {
@@ -1691,11 +1706,23 @@ fn fp_and_malformed_parity_across_step_blocks_and_jit() {
     // 2. Malformed reserved-bit encodings must raise `IllegalInstruction` in
     // `step`, cached basic blocks, and JIT alike.
     let malformed_cases: [(&str, u32); 5] = [
-        ("fmr nonzero fra", (63 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (72 << 1)),
+        (
+            "fmr nonzero fra",
+            (63 << 26) | (3 << 21) | (1 << 16) | (2 << 11) | (72 << 1),
+        ),
         ("fcmpu rc=1", (63 << 26) | (1 << 16) | (2 << 11) | 1),
-        ("fcmpo reserved rt", (63 << 26) | (1 << 21) | (1 << 16) | (2 << 11) | (32 << 1)),
-        ("cmp reserved bit", (31 << 26) | (2 << 21) | (3 << 16) | (4 << 11)),
-        ("cntlzw nonzero rb", (31 << 26) | (3 << 21) | (4 << 16) | (1 << 11) | (26 << 1)),
+        (
+            "fcmpo reserved rt",
+            (63 << 26) | (1 << 21) | (1 << 16) | (2 << 11) | (32 << 1),
+        ),
+        (
+            "cmp reserved bit",
+            (31 << 26) | (2 << 21) | (3 << 16) | (4 << 11),
+        ),
+        (
+            "cntlzw nonzero rb",
+            (31 << 26) | (3 << 21) | (4 << 16) | (1 << 11) | (26 << 1),
+        ),
     ];
     for (name, word) in malformed_cases {
         let mut mem = PpcSectionMem::new();
