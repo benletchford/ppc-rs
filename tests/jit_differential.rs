@@ -1549,3 +1549,42 @@ fn fp_load_store_helpers_check_msr_fp_available() {
         assert_eq!(run(true), expected, "{name}: JIT must match interpreter");
     }
 }
+
+#[test]
+fn plain_run_uses_cached_blocks_and_jit() {
+    const CODE: u32 = 0x1000;
+    // Loop: addi r3, r3, 1; bdnz CODE; blr
+    let words = [
+        d_form(14, 3, 3, 1),
+        0x4200_fffc, // bdnz -4 -> CODE
+        0x4e80_0020, // blr -> halt_pc = 0
+    ];
+    let exec = |jit| {
+        let mut memory = PpcSectionMem::new();
+        memory.add_readonly_region(CODE, words.into_iter().flat_map(u32::to_be_bytes).collect());
+        let mut cpu = PpcCpu::new();
+        cpu.pc = CODE;
+        cpu.lr = 0;
+        cpu.ctr = 32;
+        if jit {
+            cpu.enable_jit(PpcJitConfig {
+                threshold: 2,
+                hot_threshold: 4,
+                background: false,
+                verify: true,
+                jitdump: false,
+            })
+            .unwrap();
+        }
+        let result = cpu.run(&mut memory, 200, 0);
+        if jit {
+            let stats = cpu.jit_stats();
+            assert!(stats.blocks_compiled >= 1, "{stats:?}");
+            assert!(stats.block_runs >= 1, "{stats:?}");
+        }
+        (result, cpu.gpr[3], cpu.time_base())
+    };
+    let expected = exec(false);
+    assert_eq!(expected.1, 32);
+    assert_eq!(exec(true), expected);
+}
