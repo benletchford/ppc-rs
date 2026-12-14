@@ -1434,7 +1434,54 @@ impl PpcCpu {
         }
     }
 
+    /// Whether `fp_adjusted_binary_result` or `fp_adjusted_mul_add_result` can
+    /// alter `result.status` or produce an `OE`/`UE`-adjusted result.
+    ///
+    /// When `result.status` carries neither `OVERFLOW` nor `UNDERFLOW`, the
+    /// quad-precision recomputation can only matter if `result.value` is the
+    /// largest finite magnitude with `INEXACT` (hidden overflow under directed
+    /// rounding), or if the exact infinite-precision value is tiny
+    /// (`0 < |exact| < 2^emin`). Because both double- and single-precision
+    /// operations compute on the full double-precision FPR operands and round
+    /// monotonically to the destination format where `2^emin` is exact, any
+    /// result strictly above `2^emin` (or an exact zero without `INEXACT`)
+    /// cannot be tiny.
+    fn fp_needs_quad_adjustment(result: StatusAnd<ApDouble>, single: bool) -> bool {
+        if result.status.contains(ApStatus::OVERFLOW) || result.status.contains(ApStatus::UNDERFLOW)
+        {
+            return true;
+        }
+        let inexact = result.status.contains(ApStatus::INEXACT);
+        if inexact && Self::fp_is_largest(result.value, single) {
+            return true;
+        }
+        let magnitude = result.value.to_bits() as u64 & 0x7fff_ffff_ffff_ffff;
+        if magnitude == 0 {
+            return inexact;
+        }
+        let min_normal = if single {
+            0x3810_0000_0000_0000u64
+        } else {
+            0x0010_0000_0000_0000u64
+        };
+        magnitude <= min_normal
+    }
+
     fn fp_adjusted_binary_result(
+        &self,
+        a_bits: u64,
+        b_bits: u64,
+        operation: FpBinaryOperation,
+        single: bool,
+        result: &mut StatusAnd<ApDouble>,
+    ) -> Option<FpAdjustedResult> {
+        if !Self::fp_needs_quad_adjustment(*result, single) {
+            return None;
+        }
+        self.fp_adjusted_binary_result_quad(a_bits, b_bits, operation, single, result)
+    }
+
+    fn fp_adjusted_binary_result_quad(
         &self,
         a_bits: u64,
         b_bits: u64,
@@ -1484,6 +1531,20 @@ impl PpcCpu {
     }
 
     fn fp_adjusted_mul_add_result(
+        &self,
+        a_bits: u64,
+        c_bits: u64,
+        b_bits: u64,
+        control: FpMulAddControl,
+        result: &mut StatusAnd<ApDouble>,
+    ) -> Option<FpAdjustedResult> {
+        if !Self::fp_needs_quad_adjustment(*result, control.single) {
+            return None;
+        }
+        self.fp_adjusted_mul_add_result_quad(a_bits, c_bits, b_bits, control, result)
+    }
+
+    fn fp_adjusted_mul_add_result_quad(
         &self,
         a_bits: u64,
         c_bits: u64,
@@ -1638,6 +1699,25 @@ impl PpcCpu {
         Some(self.fp_narrow_adjusted_quad(source.value, source, adjustment, true))
     }
 
+    fn fp_mul_add_invalid_flags(a_bits: u64, c_bits: u64, b_bits: u64) -> u32 {
+        let mut invalid = 0;
+        if Self::is_signaling_nan(a_bits)
+            || Self::is_signaling_nan(b_bits)
+            || Self::is_signaling_nan(c_bits)
+        {
+            invalid |= 1u32 << FPSCR_VXSNAN;
+        }
+        if (Self::fp_is_zero(a_bits) && Self::fp_is_infinite(c_bits))
+            || (Self::fp_is_infinite(a_bits) && Self::fp_is_zero(c_bits))
+        {
+            invalid |= 1u32 << FPSCR_VXIMZ;
+        }
+        if invalid == 0 {
+            invalid = 1u32 << FPSCR_VXISI;
+        }
+        invalid
+    }
+
     fn fp_mul_add(
         &self,
         a_bits: u64,
@@ -1659,22 +1739,79 @@ impl PpcCpu {
             result.value = -result.value;
             truncated = -truncated;
         }
-        let mut invalid = 0;
-        if Self::is_signaling_nan(a_bits)
-            || Self::is_signaling_nan(b_bits)
-            || Self::is_signaling_nan(c_bits)
-        {
-            invalid |= 1u32 << FPSCR_VXSNAN;
-        }
-        if (Self::fp_is_zero(a_bits) && Self::fp_is_infinite(c_bits))
-            || (Self::fp_is_infinite(a_bits) && Self::fp_is_zero(c_bits))
-        {
-            invalid |= 1u32 << FPSCR_VXIMZ;
-        }
-        if invalid == 0 {
-            invalid = 1u32 << FPSCR_VXISI;
-        }
+        let invalid = Self::fp_mul_add_invalid_flags(a_bits, c_bits, b_bits);
         (result, truncated, invalid)
+    }
+
+    /// Round a quad-precision toward-zero intermediate to single precision
+    /// without double rounding (Boldo & Melquiond round-to-odd), then widen
+    /// the rounded and truncated single results back to `ApDouble`.
+    ///
+    /// PowerPC single-precision arithmetic (`fadds`, `fsubs`, `fmuls`,
+    /// `fdivs`, `fmadds`, `fmsubs`, `fnmadds`, `fnmsubs`) operates on the full
+    /// 64-bit double-precision FPR operands and rounds the result once to
+    /// single precision (MPCFPE32B Rev. 2 §3.3.3, Ch. 8). Computing in 113-bit
+    /// `ApQuad` toward zero and setting bit 0 when inexact preserves the exact
+    /// sticky bit strictly below the 24-bit single rounding boundary so the
+    /// single narrowing step produces the exact result and IEEE status in all
+    /// four rounding modes.
+    fn fp_quad_to_single_rounded(
+        &self,
+        exact_trunc: StatusAnd<ApQuad>,
+        zero_in_mode: impl FnOnce() -> StatusAnd<ApQuad>,
+        extra_status: ApStatus,
+        negate_result: bool,
+    ) -> (StatusAnd<ApDouble>, ApDouble) {
+        let (mut single, mut truncated_single) = if exact_trunc.value.is_zero() {
+            let in_mode = zero_in_mode();
+            let mut ignored = false;
+            let mut s: StatusAnd<ApSingle> =
+                in_mode.value.convert_r(self.fp_rounding_mode(), &mut ignored);
+            s.status |= in_mode.status | extra_status;
+            let t: StatusAnd<ApSingle> =
+                exact_trunc.value.convert_r(ApRound::TowardZero, &mut ignored);
+            (s, t.value)
+        } else if !exact_trunc.value.is_finite() {
+            let mut ignored = false;
+            let mut s: StatusAnd<ApSingle> =
+                exact_trunc.value.convert_r(self.fp_rounding_mode(), &mut ignored);
+            s.status |= exact_trunc.status | extra_status;
+            let t: StatusAnd<ApSingle> =
+                exact_trunc.value.convert_r(ApRound::TowardZero, &mut ignored);
+            (s, t.value)
+        } else {
+            let rto = if exact_trunc.status.contains(ApStatus::INEXACT) {
+                ApQuad::from_bits(exact_trunc.value.to_bits() | 1)
+            } else {
+                exact_trunc.value
+            };
+            let mut ignored = false;
+            let mut s: StatusAnd<ApSingle> = rto.convert_r(self.fp_rounding_mode(), &mut ignored);
+            s.status |= extra_status;
+            if exact_trunc.status.contains(ApStatus::INEXACT) {
+                s.status |= ApStatus::INEXACT;
+            }
+            let t: StatusAnd<ApSingle> = rto.convert_r(ApRound::TowardZero, &mut ignored);
+            (s, t.value)
+        };
+        if negate_result && !single.value.is_nan() {
+            single.value = -single.value;
+            truncated_single = -truncated_single;
+        }
+        let mut ignored = false;
+        let widened: StatusAnd<ApDouble> = single
+            .value
+            .convert_r(ApRound::NearestTiesToEven, &mut ignored);
+        let mut ignored_truncated = false;
+        let widened_truncated: StatusAnd<ApDouble> = truncated_single
+            .convert_r(ApRound::NearestTiesToEven, &mut ignored_truncated);
+        (
+            StatusAnd {
+                status: single.status,
+                value: widened.value,
+            },
+            widened_truncated.value,
+        )
     }
 
     fn fp_mul_add_single(
@@ -1685,45 +1822,28 @@ impl PpcCpu {
         subtract_b: bool,
         negate_result: bool,
     ) -> (StatusAnd<ApDouble>, ApDouble, u32) {
-        let convert = |bits: u64| {
-            let mut loses_info = false;
-            let value: StatusAnd<ApSingle> = ApDouble::from_bits(u128::from(bits))
-                .convert_r(ApRound::NearestTiesToEven, &mut loses_info);
+        let to_quad = |bits: u64| {
+            let mut ignored = false;
+            let value: StatusAnd<ApQuad> = ApDouble::from_bits(u128::from(bits))
+                .convert_r(ApRound::NearestTiesToEven, &mut ignored);
             value
         };
-        let a = convert(a_bits);
-        let c = convert(c_bits);
-        let mut b = convert(b_bits);
+        let a = to_quad(a_bits);
+        let c = to_quad(c_bits);
+        let mut b = to_quad(b_bits);
         if subtract_b {
             b.value = -b.value;
         }
-        let mut single = a.value.mul_add_r(c.value, b.value, self.fp_rounding_mode());
-        single.status |= a.status | b.status | c.status;
-        let mut truncated_single = a
-            .value
-            .mul_add_r(c.value, b.value, ApRound::TowardZero)
-            .value;
-        if negate_result && !single.value.is_nan() {
-            single.value = -single.value;
-            truncated_single = -truncated_single;
-        }
-        let mut ignored = false;
-        let widened: StatusAnd<ApDouble> = single
-            .value
-            .convert_r(ApRound::NearestTiesToEven, &mut ignored);
-        let mut ignored_truncated = false;
-        let widened_truncated: StatusAnd<ApDouble> =
-            truncated_single.convert_r(ApRound::NearestTiesToEven, &mut ignored_truncated);
-
-        let (_, _, invalid) = self.fp_mul_add(a_bits, c_bits, b_bits, subtract_b, false);
-        (
-            StatusAnd {
-                status: single.status,
-                value: widened.value,
-            },
-            widened_truncated.value,
-            invalid,
-        )
+        let extra = a.status | b.status | c.status;
+        let exact_trunc = a.value.mul_add_r(c.value, b.value, ApRound::TowardZero);
+        let (result, truncated) = self.fp_quad_to_single_rounded(
+            exact_trunc,
+            || a.value.mul_add_r(c.value, b.value, self.fp_rounding_mode()),
+            extra,
+            negate_result,
+        );
+        let invalid = Self::fp_mul_add_invalid_flags(a_bits, c_bits, b_bits);
+        (result, truncated, invalid)
     }
 
     fn fp_binary_single(
@@ -1732,35 +1852,27 @@ impl PpcCpu {
         b_bits: u64,
         operation: FpBinaryOperation,
     ) -> (StatusAnd<ApDouble>, ApDouble) {
-        let convert = |bits: u64| {
+        let to_quad = |bits: u64| {
             let mut ignored = false;
-            let value: StatusAnd<ApSingle> = ApDouble::from_bits(u128::from(bits))
+            let value: StatusAnd<ApQuad> = ApDouble::from_bits(u128::from(bits))
                 .convert_r(ApRound::NearestTiesToEven, &mut ignored);
             value
         };
-        let a = convert(a_bits);
-        let b = convert(b_bits);
+        let a = to_quad(a_bits);
+        let b = to_quad(b_bits);
         let calculate = |round| match operation {
             FpBinaryOperation::Add => a.value.add_r(b.value, round),
             FpBinaryOperation::Subtract => a.value.sub_r(b.value, round),
             FpBinaryOperation::Multiply => a.value.mul_r(b.value, round),
             FpBinaryOperation::Divide => a.value.div_r(b.value, round),
         };
-        let mut single = calculate(self.fp_rounding_mode());
-        single.status |= a.status | b.status;
-        let truncated = calculate(ApRound::TowardZero);
-        let widen = |value: ApSingle| {
-            let mut ignored = false;
-            let widened: StatusAnd<ApDouble> =
-                value.convert_r(ApRound::NearestTiesToEven, &mut ignored);
-            widened.value
-        };
-        (
-            StatusAnd {
-                status: single.status,
-                value: widen(single.value),
-            },
-            widen(truncated.value),
+        let extra = a.status | b.status;
+        let exact_trunc = calculate(ApRound::TowardZero);
+        self.fp_quad_to_single_rounded(
+            exact_trunc,
+            || calculate(self.fp_rounding_mode()),
+            extra,
+            false,
         )
     }
 
@@ -1875,28 +1987,79 @@ impl PpcCpu {
         (897..=1150).contains(&((bits >> 52) & 0x7ff)) && bits & 0x1fff_ffff == 0
     }
 
-    /// Native evaluation for operands that are normal singles.
+    /// Whether `bits` is a normal binary32 value widened to binary64, or `±0.0`.
+    fn is_exact_normal_or_zero_single(bits: u64) -> bool {
+        Self::is_exact_normal_single(bits) || Self::fp_is_zero(bits)
+    }
+
+    /// Sign of an exact zero sum `a + b` (for `±0.0 + ±0.0` or `x + (-x)`):
+    /// `-0.0` if both operands are `-0.0`, `+0.0` if both are `+0.0`, and
+    /// `-0.0` iff rounding toward `-∞` (`mode == 3`) otherwise.
+    fn fp_exact_zero_sum_bits(a_bits: u64, b_bits: u64, mode: u32) -> u64 {
+        const SIGN_MASK: u64 = 1 << 63;
+        if a_bits == SIGN_MASK && b_bits == SIGN_MASK {
+            SIGN_MASK
+        } else if a_bits == 0 && b_bits == 0 {
+            0
+        } else if mode == 3 {
+            SIGN_MASK
+        } else {
+            0
+        }
+    }
+
+    /// Knuth `TwoSum(a, b)` reduced to a binary64 representative in the same
+    /// open single-precision rounding interval as `a + b`.
     ///
-    /// The single-precision operation is computed in binary64 and then
-    /// rounded once more by [`Self::fast_single_round`] in the FPSCR mode.
-    /// That is exact in every case accepted here:
+    /// Both `a` and `b` must be nonzero finite normal `f64` values with biased
+    /// exponents `<= 2045` so no intermediate overflows or underflows when the
+    /// sum lies in binades `898..=1150`. Returns `Some(0)` on exact zero
+    /// cancellation (`a == -b`), `Some(bits)` with `exp in 898..=1150` when
+    /// `fast_single_round(bits, mode)` is exact, or `None` to fall back.
+    fn fp_two_sum_single_bits(a: f64, b: f64) -> Option<u64> {
+        const SIGN_MASK: u64 = 1 << 63;
+        let s = a + b;
+        if s == 0.0 {
+            return Some(0);
+        }
+        let v = s - a;
+        let err = (a - (s - v)) + (b - v);
+        let s_bits = s.to_bits();
+        let s_exp = (s_bits >> 52) & 0x7ff;
+        if !(898..=1150).contains(&s_exp) {
+            return None;
+        }
+        if err == 0.0 {
+            return Some(s_bits);
+        }
+        let discarded = s_bits & 0x1fff_ffff;
+        if discarded != 0 && discarded != 0x1000_0000 {
+            Some(s_bits)
+        } else if (err.to_bits() ^ s_bits) & SIGN_MASK == 0 {
+            Some(s_bits + 1)
+        } else if s_exp == 898 && (s_bits & 0x000f_ffff_ffff_ffff) == 0 {
+            None
+        } else {
+            Some(s_bits - 1)
+        }
+    }
+
+    /// Native evaluation for `fadds`/`fsubs`/`fmuls`/`fdivs`.
     ///
-    /// * Products of two 24-bit significands have at most 48 bits, and sums
-    ///   whose exponents differ by at most 28 have at most 53, so the
-    ///   binary64 result *is* the exact result.
-    /// * A quotient of 24-bit significands that is not itself a 24- or
-    ///   25-bit number lies at least 2^-48 (relative) away from every 24-bit
-    ///   value and every midpoint between two of them, further than the
-    ///   2^-53 binary64 rounding error. So the binary64 quotient truncates
-    ///   to the same 24 bits as the exact one, has a nonzero sticky part
-    ///   exactly when the quotient is inexact, and lies on the same side of
-    ///   every midpoint: rounding it again gives the correctly rounded
-    ///   single, the right INEXACT, and the right FR in every mode.
+    /// * `fadds`/`fsubs` accept any finite normal `f64` operands with biased
+    ///   exponents in `1..=2045` (plus `±0.0`), including double-precision
+    ///   operands such as the PowerPC `int32 -> f32` `fsubs` idiom
+    ///   (`0x4330_0000_8000_xxxx - 0x4330_0000_8000_0000`), using Knuth's
+    ///   `TwoSum` ([`Self::fp_two_sum_single_bits`]) to avoid double rounding.
+    /// * `fmuls`/`fdivs` accept operands that are exact normal singles or
+    ///   `±0.0`: products of two 24-bit significands are exact in binary64,
+    ///   and quotients of 24-bit significands lie far enough from every single
+    ///   value and midpoint that rounding the binary64 quotient once more via
+    ///   [`Self::fast_single_round`] is exact in all four modes.
     ///
-    /// Results are required to be normal, nonzero, below the largest finite
-    /// single and above the smallest normal binade, which excludes every
-    /// overflow, underflow and tininess case (and with them the FPSCR\[OE\]
-    /// and FPSCR\[UE\] result adjustments) as well as zero signs.
+    /// Nonzero computed results are required to be normal, below the largest
+    /// finite single and above the smallest normal binade, excluding overflow,
+    /// underflow, tininess, and `FPSCR[OE]`/`FPSCR[UE]` adjustments.
     fn try_fast_single_binary(
         &mut self,
         frt: u8,
@@ -1905,24 +2068,91 @@ impl PpcCpu {
         operation: FpBinaryOperation,
         rc: bool,
     ) -> bool {
-        if !Self::is_exact_normal_single(a_bits) || !Self::is_exact_normal_single(b_bits) {
-            return false;
-        }
-        let (a, b) = (f64::from_bits(a_bits), f64::from_bits(b_bits));
-        let exponent_gap = || ((a_bits >> 52) & 0x7ff).abs_diff((b_bits >> 52) & 0x7ff);
-        let exact = match operation {
-            FpBinaryOperation::Add if exponent_gap() <= 28 => a + b,
-            FpBinaryOperation::Subtract if exponent_gap() <= 28 => a - b,
-            FpBinaryOperation::Multiply => a * b,
-            FpBinaryOperation::Divide => a / b,
-            _ => return false,
+        const SIGN_MASK: u64 = 1 << 63;
+        let a_zero = Self::fp_is_zero(a_bits);
+        let b_zero = Self::fp_is_zero(b_bits);
+        let mode = self.fpscr & 3;
+        let bits = match operation {
+            FpBinaryOperation::Add | FpBinaryOperation::Subtract => {
+                let b_eff = if matches!(operation, FpBinaryOperation::Subtract) {
+                    b_bits ^ SIGN_MASK
+                } else {
+                    b_bits
+                };
+                if a_zero && b_zero {
+                    let zero = Self::fp_exact_zero_sum_bits(a_bits, b_eff, mode);
+                    self.apply_fp_status(ApStatus::OK, 0, false, true);
+                    self.finish_fp_result(frt, zero, rc);
+                    return true;
+                }
+                if a_zero {
+                    if Self::is_exact_normal_single(b_eff) {
+                        self.apply_fp_status(ApStatus::OK, 0, false, true);
+                        self.finish_fp_result(frt, b_eff, rc);
+                        return true;
+                    }
+                    b_eff
+                } else if b_zero {
+                    if Self::is_exact_normal_single(a_bits) {
+                        self.apply_fp_status(ApStatus::OK, 0, false, true);
+                        self.finish_fp_result(frt, a_bits, rc);
+                        return true;
+                    }
+                    a_bits
+                } else {
+                    let exp_a = (a_bits >> 52) & 0x7ff;
+                    let exp_b = (b_eff >> 52) & 0x7ff;
+                    if !(1..=2045).contains(&exp_a) || !(1..=2045).contains(&exp_b) {
+                        return false;
+                    }
+                    let Some(sum_bits) =
+                        Self::fp_two_sum_single_bits(f64::from_bits(a_bits), f64::from_bits(b_eff))
+                    else {
+                        return false;
+                    };
+                    if sum_bits == 0 {
+                        let zero = Self::fp_exact_zero_sum_bits(0, SIGN_MASK, mode);
+                        self.apply_fp_status(ApStatus::OK, 0, false, true);
+                        self.finish_fp_result(frt, zero, rc);
+                        return true;
+                    }
+                    sum_bits
+                }
+            }
+            FpBinaryOperation::Multiply => {
+                if !Self::is_exact_normal_or_zero_single(a_bits)
+                    || !Self::is_exact_normal_or_zero_single(b_bits)
+                {
+                    return false;
+                }
+                if a_zero || b_zero {
+                    let zero = (a_bits ^ b_bits) & SIGN_MASK;
+                    self.apply_fp_status(ApStatus::OK, 0, false, true);
+                    self.finish_fp_result(frt, zero, rc);
+                    return true;
+                }
+                (f64::from_bits(a_bits) * f64::from_bits(b_bits)).to_bits()
+            }
+            FpBinaryOperation::Divide => {
+                if !Self::is_exact_normal_or_zero_single(a_bits)
+                    || !Self::is_exact_normal_or_zero_single(b_bits)
+                    || b_zero
+                {
+                    return false;
+                }
+                if a_zero {
+                    let zero = (a_bits ^ b_bits) & SIGN_MASK;
+                    self.apply_fp_status(ApStatus::OK, 0, false, true);
+                    self.finish_fp_result(frt, zero, rc);
+                    return true;
+                }
+                (f64::from_bits(a_bits) / f64::from_bits(b_bits)).to_bits()
+            }
         };
-        let bits = exact.to_bits();
         if !(898..=1150).contains(&((bits >> 52) & 0x7ff)) {
             return false;
         }
-        let Some((rounded, status, incremented)) = Self::fast_single_round(bits, self.fpscr & 3)
-        else {
+        let Some((rounded, status, incremented)) = Self::fast_single_round(bits, mode) else {
             return false;
         };
         if rounded & 0x7fff_ffff_ffff_ffff == 0x47ef_ffff_e000_0000 {
@@ -1930,6 +2160,75 @@ impl PpcCpu {
         }
         self.apply_fp_status(status, 0, incremented, true);
         self.finish_fp_result(frt, rounded, rc);
+        true
+    }
+
+    /// Native evaluation for single-precision fused multiply-add (`fmadds`,
+    /// `fmsubs`, `fnmadds`, `fnmsubs`) when all three operands are normal
+    /// singles or `±0.0`.
+    fn try_fast_single_mul_add(
+        &mut self,
+        frt: u8,
+        a_bits: u64,
+        c_bits: u64,
+        b_bits: u64,
+        control: FpMulAddControl,
+        rc: bool,
+    ) -> bool {
+        const SIGN_MASK: u64 = 1 << 63;
+        if !Self::is_exact_normal_or_zero_single(a_bits)
+            || !Self::is_exact_normal_or_zero_single(c_bits)
+            || !Self::is_exact_normal_or_zero_single(b_bits)
+        {
+            return false;
+        }
+        let b_eff = if control.subtract_b {
+            b_bits ^ SIGN_MASK
+        } else {
+            b_bits
+        };
+        let mode = self.fpscr & 3;
+        let negate = if control.negate_result { SIGN_MASK } else { 0 };
+        let prod_zero = Self::fp_is_zero(a_bits) || Self::fp_is_zero(c_bits);
+        let b_zero = Self::fp_is_zero(b_eff);
+        if prod_zero {
+            let prod_bits = (a_bits ^ c_bits) & SIGN_MASK;
+            let result = if b_zero {
+                Self::fp_exact_zero_sum_bits(prod_bits, b_eff, mode)
+            } else {
+                b_eff
+            } ^ negate;
+            self.apply_fp_status(ApStatus::OK, 0, false, true);
+            self.finish_fp_result(frt, result, rc);
+            return true;
+        }
+        let prod = f64::from_bits(a_bits) * f64::from_bits(c_bits);
+        let bits = if b_zero {
+            let prod_bits = prod.to_bits();
+            if !(898..=1150).contains(&((prod_bits >> 52) & 0x7ff)) {
+                return false;
+            }
+            prod_bits
+        } else {
+            let Some(sum_bits) = Self::fp_two_sum_single_bits(prod, f64::from_bits(b_eff)) else {
+                return false;
+            };
+            if sum_bits == 0 {
+                let zero = Self::fp_exact_zero_sum_bits(0, SIGN_MASK, mode) ^ negate;
+                self.apply_fp_status(ApStatus::OK, 0, false, true);
+                self.finish_fp_result(frt, zero, rc);
+                return true;
+            }
+            sum_bits
+        };
+        let Some((rounded, status, incremented)) = Self::fast_single_round(bits, mode) else {
+            return false;
+        };
+        if rounded & 0x7fff_ffff_ffff_ffff == 0x47ef_ffff_e000_0000 {
+            return false;
+        }
+        self.apply_fp_status(status, 0, incremented, true);
+        self.finish_fp_result(frt, rounded ^ negate, rc);
         true
     }
 
@@ -1962,22 +2261,33 @@ impl PpcCpu {
         self.finish_ap_single_result_adjusted(frt, result, truncated, adjusted, invalid, rc);
     }
 
-    /// `fctiwz` for finite values whose truncation fits in an `i32`: the
-    /// result can only be exact or INEXACT, and rounding toward zero never
-    /// increments the fraction.
-    fn fast_convert_to_i32_toward_zero(&mut self, bits: u64) -> Option<u32> {
+    /// `fctiw`/`fctiwz` for finite values whose rounded result fits in an `i32`:
+    /// the result can only be exact or `INEXACT`, and `FR` reflects whether
+    /// rounding increased the magnitude relative to truncation toward zero.
+    fn fast_convert_to_i32(&mut self, bits: u64, round: ApRound) -> Option<u32> {
         let value = f64::from_bits(bits);
-        if !(value > -2_147_483_649.0 && value < 2_147_483_648.0) {
+        if !value.is_finite() {
+            return None;
+        }
+        let rounded = match round {
+            ApRound::TowardZero => value.trunc(),
+            ApRound::NearestTiesToEven => value.round_ties_even(),
+            ApRound::TowardPositive => value.ceil(),
+            ApRound::TowardNegative => value.floor(),
+            ApRound::NearestTiesToAway => return None,
+        };
+        if !(-2_147_483_648.0..=2_147_483_647.0).contains(&rounded) {
             return None;
         }
         let truncated = value.trunc();
-        let status = if truncated == value {
+        let status = if rounded == value {
             ApStatus::OK
         } else {
             ApStatus::INEXACT
         };
-        self.apply_fp_status(status, 1u32 << FPSCR_VXCVI, false, true);
-        Some(truncated as i32 as u32)
+        let fraction_incremented = rounded.abs() > truncated.abs();
+        self.apply_fp_status(status, 1u32 << FPSCR_VXCVI, fraction_incremented, true);
+        Some(rounded as i32 as u32)
     }
 
     fn fp_single_bits(&self, bits: u64) -> u32 {
@@ -2000,16 +2310,10 @@ impl PpcCpu {
     }
 
     fn recompute_fpscr_summaries(&mut self) {
-        let invalid = (FPSCR_VXSNAN..=FPSCR_VXVC).any(|bit| self.fpscr_bit(bit))
-            || self.fpscr_bit(FPSCR_VXSOFT)
-            || self.fpscr_bit(FPSCR_VXSQRT)
-            || self.fpscr_bit(FPSCR_VXCVI);
+        let invalid = (self.fpscr & FPSCR_VX_BITS_MASK) != 0;
         self.set_fpscr_bit(FPSCR_VX, invalid);
-        let enabled = (invalid && self.fpscr_bit(FPSCR_VE))
-            || (self.fpscr_bit(FPSCR_OX) && self.fpscr_bit(FPSCR_OE))
-            || (self.fpscr_bit(FPSCR_UX) && self.fpscr_bit(FPSCR_UE))
-            || (self.fpscr_bit(FPSCR_ZX) && self.fpscr_bit(FPSCR_ZE))
-            || (self.fpscr_bit(FPSCR_XX) && self.fpscr_bit(FPSCR_XE));
+        // VX..=XX (bits 2..=6) sit 22 bits above VE..=XE (bits 24..=28).
+        let enabled = ((self.fpscr >> 22) & self.fpscr & FPSCR_ENABLE_BITS_MASK) != 0;
         self.set_fpscr_bit(FPSCR_FEX, enabled);
     }
 
@@ -2037,11 +2341,7 @@ impl PpcCpu {
             } else {
                 invalid_flags
             };
-            for bit in 0..32 {
-                if flags & (1u32 << bit) != 0 {
-                    self.set_fpscr_bit(bit, true);
-                }
-            }
+            self.fpscr |= flags.reverse_bits();
         }
         if status.contains(ApStatus::DIV_BY_ZERO) {
             self.set_fpscr_bit(FPSCR_ZX, true);
@@ -2063,24 +2363,7 @@ impl PpcCpu {
             );
         }
         self.recompute_fpscr_summaries();
-        let newly_raised = [
-            FPSCR_OX,
-            FPSCR_UX,
-            FPSCR_ZX,
-            FPSCR_XX,
-            FPSCR_VXSNAN,
-            FPSCR_VXISI,
-            FPSCR_VXIDI,
-            FPSCR_VXZDZ,
-            FPSCR_VXIMZ,
-            FPSCR_VXVC,
-            FPSCR_VXSOFT,
-            FPSCR_VXSQRT,
-            FPSCR_VXCVI,
-        ]
-        .into_iter()
-        .any(|bit| (before & (1 << (31 - bit))) == 0 && self.fpscr_bit(bit));
-        if newly_raised {
+        if ((self.fpscr & !before) & FPSCR_EXCEPTION_BITS_MASK) != 0 {
             self.set_fpscr_bit(FPSCR_FX, true);
         }
     }
@@ -2312,6 +2595,28 @@ const FPSCR_OE: u8 = 25;
 const FPSCR_UE: u8 = 26;
 const FPSCR_ZE: u8 = 27;
 const FPSCR_XE: u8 = 28;
+const fn fpscr_bit_mask(bit: u8) -> u32 {
+    1u32 << (31 - bit)
+}
+const FPSCR_VX_BITS_MASK: u32 = fpscr_bit_mask(FPSCR_VXSNAN)
+    | fpscr_bit_mask(FPSCR_VXISI)
+    | fpscr_bit_mask(FPSCR_VXIDI)
+    | fpscr_bit_mask(FPSCR_VXZDZ)
+    | fpscr_bit_mask(FPSCR_VXIMZ)
+    | fpscr_bit_mask(FPSCR_VXVC)
+    | fpscr_bit_mask(FPSCR_VXSOFT)
+    | fpscr_bit_mask(FPSCR_VXSQRT)
+    | fpscr_bit_mask(FPSCR_VXCVI);
+const FPSCR_ENABLE_BITS_MASK: u32 = fpscr_bit_mask(FPSCR_VE)
+    | fpscr_bit_mask(FPSCR_OE)
+    | fpscr_bit_mask(FPSCR_UE)
+    | fpscr_bit_mask(FPSCR_ZE)
+    | fpscr_bit_mask(FPSCR_XE);
+const FPSCR_EXCEPTION_BITS_MASK: u32 = fpscr_bit_mask(FPSCR_OX)
+    | fpscr_bit_mask(FPSCR_UX)
+    | fpscr_bit_mask(FPSCR_ZX)
+    | fpscr_bit_mask(FPSCR_XX)
+    | FPSCR_VX_BITS_MASK;
 /// MSR bit 18 (`FP`) in PowerPC's MSB=0 numbering.
 pub const PPC_MSR_FP_AVAILABLE_BIT: u8 = 18;
 /// Host-order mask for MSR bit 18 (`FP`).
@@ -4021,6 +4326,21 @@ impl PpcCpu {
             self.fpr[frc as usize],
             self.fpr[frb as usize],
         );
+        if control.single && self.try_fast_single_mul_add(frt, a, c, b, control, rc) {
+            return;
+        }
+        self.fp_mul_add_reference(frt, a, c, b, control, rc);
+    }
+
+    fn fp_mul_add_reference(
+        &mut self,
+        frt: u8,
+        a: u64,
+        c: u64,
+        b: u64,
+        control: FpMulAddControl,
+        rc: bool,
+    ) {
         let (mut result, truncated, invalid) = if control.single {
             self.fp_mul_add_single(a, c, b, control.subtract_b, control.negate_result)
         } else {
@@ -5339,7 +5659,11 @@ impl PpcCpu {
                 // low 32 bits with high 32 "undefined". We zero
                 // the high half for determinism.
                 let bits = self.fpr[frb as usize];
-                if let Some(value) = self.fp_convert_to_i32(bits, self.fp_rounding_mode()) {
+                let round = self.fp_rounding_mode();
+                if let Some(value) = self
+                    .fast_convert_to_i32(bits, round)
+                    .or_else(|| self.fp_convert_to_i32(bits, round))
+                {
                     self.fpr[frt as usize] = u64::from(value);
                 }
                 self.finish_fp_record(rc);
@@ -5349,7 +5673,7 @@ impl PpcCpu {
                 // FPSCR.RN.
                 let bits = self.fpr[frb as usize];
                 if let Some(value) = self
-                    .fast_convert_to_i32_toward_zero(bits)
+                    .fast_convert_to_i32(bits, ApRound::TowardZero)
                     .or_else(|| self.fp_convert_to_i32(bits, ApRound::TowardZero))
                 {
                     self.fpr[frt as usize] = u64::from(value);

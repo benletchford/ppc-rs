@@ -836,6 +836,9 @@ impl Emitter<'_, '_> {
             PpcInstr::Fctiwz { frt: dest, frb, rc } => {
                 self.double_op(index, pc, dest, 0, frb, 0, rc);
             }
+            PpcInstr::Fctiw { frt: dest, frb, rc } => {
+                self.double_op(index, pc, dest, 0, frb, 3, rc);
+            }
             PpcInstr::Fdiv {
                 frt: dest,
                 fra,
@@ -866,6 +869,45 @@ impl Emitter<'_, '_> {
                 let fields = self.c32(fields);
                 let pc_value = self.c32(pc);
                 let result = self.call(helper!(single_binary), false, &[fields, pc_value]);
+                self.check_fault(result, index);
+                self.invalidate();
+            }
+            PpcInstr::Fmadds {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fmsubs {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fnmadds {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fnmsubs {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            } => {
+                let subtract_b = matches!(instr, PpcInstr::Fmsubs { .. } | PpcInstr::Fnmsubs { .. });
+                let negate_result =
+                    matches!(instr, PpcInstr::Fnmadds { .. } | PpcInstr::Fnmsubs { .. });
+                let fields =
+                    helpers::fp_mul_add_fields(frt, fra, frc, frb, subtract_b, negate_result, rc);
+                let fields = self.c32(fields);
+                let pc_value = self.c32(pc);
+                let result = self.call(helper!(single_mul_add), false, &[fields, pc_value]);
                 self.check_fault(result, index);
                 self.invalidate();
             }
