@@ -10,7 +10,7 @@
 use super::JitCtx;
 use crate::{
     ApDouble, ApRound, FPSCR_VXIDI, FPSCR_VXSOFT, FPSCR_VXZDZ, Float, FpBinaryOperation,
-    PpcAlignmentPolicy, PpcCpu, PpcException, PpcMemoryAccess, PpcStepResult,
+    FpMulAddControl, PpcAlignmentPolicy, PpcCpu, PpcException, PpcMemoryAccess, PpcStepResult,
 };
 
 pub(super) const FAULT_BIT: u32 = 32;
@@ -47,12 +47,38 @@ const FP_OPERATION_SHIFT: u32 = 15;
 const FP_OPERATION_MASK: u32 = 3;
 const FP_RECORD_BIT: u32 = 1 << 17;
 
+// Compact argument for single-precision multiply-add (`fmadds`/`fmsubs`/
+// `fnmadds`/`fnmsubs`).
+const FP_FMA_C_SHIFT: u32 = 10;
+const FP_FMA_B_SHIFT: u32 = 15;
+const FP_FMA_SUBTRACT_B_BIT: u32 = 1 << 20;
+const FP_FMA_NEGATE_BIT: u32 = 1 << 21;
+const FP_FMA_RECORD_BIT: u32 = 1 << 22;
+
 pub(super) fn fp_fields(dest: u8, a: u8, b: u8, operation: u32, record: bool) -> u32 {
     u32::from(dest)
         | (u32::from(a) << FP_A_SHIFT)
         | (u32::from(b) << FP_B_SHIFT)
         | (operation << FP_OPERATION_SHIFT)
         | if record { FP_RECORD_BIT } else { 0 }
+}
+
+pub(super) fn fp_mul_add_fields(
+    frt: u8,
+    fra: u8,
+    frc: u8,
+    frb: u8,
+    subtract_b: bool,
+    negate_result: bool,
+    record: bool,
+) -> u32 {
+    u32::from(frt)
+        | (u32::from(fra) << FP_A_SHIFT)
+        | (u32::from(frc) << FP_FMA_C_SHIFT)
+        | (u32::from(frb) << FP_FMA_B_SHIFT)
+        | if subtract_b { FP_FMA_SUBTRACT_B_BIT } else { 0 }
+        | if negate_result { FP_FMA_NEGATE_BIT } else { 0 }
+        | if record { FP_FMA_RECORD_BIT } else { 0 }
 }
 
 /// Execute a decoded double-precision operation or ordered comparison.
@@ -73,7 +99,7 @@ pub(super) extern "C" fn double_op(ctx: *mut JitCtx, fields: u32, pc: u32) -> u6
         match (fields >> FP_OPERATION_SHIFT) & FP_OPERATION_MASK {
             0 => {
                 if let Some(value) = cpu
-                    .fast_convert_to_i32_toward_zero(b)
+                    .fast_convert_to_i32(b, ApRound::TowardZero)
                     .or_else(|| cpu.fp_convert_to_i32(b, ApRound::TowardZero))
                 {
                     cpu.fpr[dest as usize] = u64::from(value);
@@ -105,8 +131,18 @@ pub(super) extern "C" fn double_op(ctx: *mut JitCtx, fields: u32, pc: u32) -> u6
                     dest, result, truncated, adjusted, invalid, rc,
                 );
             }
-            _ => {
+            2 => {
                 cpu.execute_fp_compare(dest, a, b, true);
+            }
+            _ => {
+                let round = cpu.fp_rounding_mode();
+                if let Some(value) = cpu
+                    .fast_convert_to_i32(b, round)
+                    .or_else(|| cpu.fp_convert_to_i32(b, round))
+                {
+                    cpu.fpr[dest as usize] = u64::from(value);
+                }
+                cpu.finish_fp_record(rc);
             }
         }
         0
@@ -135,6 +171,32 @@ pub(super) extern "C" fn single_binary(ctx: *mut JitCtx, fields: u32, pc: u32) -
         };
         let rc = fields & FP_RECORD_BIT != 0;
         cpu.execute_single_binary(frt, a, b, operation, rc);
+        0
+    })
+}
+
+/// Execute a decoded single-precision multiply-add using the shared FPSCR logic.
+pub(super) extern "C" fn single_mul_add(ctx: *mut JitCtx, fields: u32, pc: u32) -> u64 {
+    guard(ctx, Some(pc), |ctx| {
+        let cpu = unsafe { &mut *ctx.cpu };
+        if !cpu.msr_fp_available() {
+            return stop(
+                ctx,
+                pc,
+                PpcStepResult::Exception(PpcException::FloatingPointUnavailable),
+            );
+        }
+        let frt = (fields & FP_REGISTER_MASK) as u8;
+        let fra = ((fields >> FP_A_SHIFT) & FP_REGISTER_MASK) as u8;
+        let frc = ((fields >> FP_FMA_C_SHIFT) & FP_REGISTER_MASK) as u8;
+        let frb = ((fields >> FP_FMA_B_SHIFT) & FP_REGISTER_MASK) as u8;
+        let control = FpMulAddControl {
+            single: true,
+            subtract_b: fields & FP_FMA_SUBTRACT_B_BIT != 0,
+            negate_result: fields & FP_FMA_NEGATE_BIT != 0,
+        };
+        let rc = fields & FP_FMA_RECORD_BIT != 0;
+        cpu.execute_fp_mul_add(frt, fra, frc, frb, control, rc);
         0
     })
 }
