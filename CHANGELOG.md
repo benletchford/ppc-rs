@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.3](https://github.com/benletchford/ppc-rs/compare/ppc-v0.9.2...ppc-v0.9.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **fpu:** round full precision operands once for single precision operations ([f1703d6](https://github.com/benletchford/ppc-rs/commit/f1703d611bbfc29eeefad6e2eff32301b14d88f0))
+* **jit:** check floating-point availability before loads and stores ([0d4996c](https://github.com/benletchford/ppc-rs/commit/0d4996c29588557201f7c1739836ff2425fbe2a7))
+
 ## [0.9.2](https://github.com/benletchford/ppc-rs/compare/ppc-v0.9.1...ppc-v0.9.2) (2026-11-25)
 
 
