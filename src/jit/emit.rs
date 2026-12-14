@@ -900,7 +900,8 @@ impl Emitter<'_, '_> {
                 frb,
                 rc,
             } => {
-                let subtract_b = matches!(instr, PpcInstr::Fmsubs { .. } | PpcInstr::Fnmsubs { .. });
+                let subtract_b =
+                    matches!(instr, PpcInstr::Fmsubs { .. } | PpcInstr::Fnmsubs { .. });
                 let negate_result =
                     matches!(instr, PpcInstr::Fnmadds { .. } | PpcInstr::Fnmsubs { .. });
                 let fields =

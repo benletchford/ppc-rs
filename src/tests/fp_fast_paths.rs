@@ -110,8 +110,8 @@ fn fctiw_fast_path_and_jit_match_interpreter_across_all_rounding_modes_and_edges
     let edges: [u64; 28] = [
         0.0f64.to_bits(),
         (-0.0f64).to_bits(),
-        1u64,                      // +min subnormal
-        0x8000_0000_0000_0001u64,  // -min subnormal
+        1u64,                     // +min subnormal
+        0x8000_0000_0000_0001u64, // -min subnormal
         0.25f64.to_bits(),
         (-0.25f64).to_bits(),
         0.5f64.to_bits(),
@@ -133,8 +133,8 @@ fn fctiw_fast_path_and_jit_match_interpreter_across_all_rounding_modes_and_edges
         (-2_147_483_649.0f64).to_bits(),
         f64::INFINITY.to_bits(),
         f64::NEG_INFINITY.to_bits(),
-        0x7ff8_0000_0000_0000u64,  // qNaN
-        0x7ff0_0000_0000_0001u64,  // sNaN
+        0x7ff8_0000_0000_0000u64, // qNaN
+        0x7ff0_0000_0000_0001u64, // sNaN
         (-12345.6789f64).to_bits(),
     ];
     for rn in 0u32..4 {
@@ -177,7 +177,10 @@ fn fctiw_fast_path_and_jit_match_interpreter_across_all_rounding_modes_and_edges
             0x4e80_0020, // blr
             0x6000_0000, // nop
         ];
-        mem.add_readonly_region(0x1000, code.into_iter().flat_map(u32::to_be_bytes).collect());
+        mem.add_readonly_region(
+            0x1000,
+            code.into_iter().flat_map(u32::to_be_bytes).collect(),
+        );
 
         for rn in 0u32..4 {
             for &bits in &[
@@ -230,7 +233,10 @@ fn fctiw_fast_path_and_jit_match_interpreter_across_all_rounding_modes_and_edges
         jit.lr = 0;
         jit.ctr = 4;
         jit.fpr[1] = 1.5f64.to_bits();
-        assert_eq!(jit.run(&mut mem, 64, 0), PpcRunResult::Halted { pc: 0, cycles: 13 });
+        assert_eq!(
+            jit.run(&mut mem, 64, 0),
+            PpcRunResult::Halted { pc: 0, cycles: 13 }
+        );
         assert!(jit.jit_stats().blocks_compiled > 0);
         jit.pc = 0x1000;
         jit.lr = 0;
@@ -313,7 +319,12 @@ fn fast_single_binary_zeros_cancellations_and_large_gaps_match_reference() {
                         fast_hits += 1;
                         assert_eq!(
                             (cpu.fpr[3], cpu.fpscr, cpu.cr, cpu.pc),
-                            (reference.fpr[3], reference.fpscr, reference.cr, reference.pc),
+                            (
+                                reference.fpr[3],
+                                reference.fpscr,
+                                reference.cr,
+                                reference.pc
+                            ),
                             "rn={rn} op={op_idx} a={a:#018x} b={b:#018x}"
                         );
                     }
@@ -321,7 +332,10 @@ fn fast_single_binary_zeros_cancellations_and_large_gaps_match_reference() {
             }
         }
     }
-    assert!(fast_hits > 3_000, "expected high fast-path hit rate, got {fast_hits}");
+    assert!(
+        fast_hits > 3_000,
+        "expected high fast-path hit rate, got {fast_hits}"
+    );
 }
 
 #[test]
@@ -341,22 +355,86 @@ fn fast_single_mul_add_matches_the_software_reference() {
     let targeted: [(u64, u64, u64); 18] = [
         (0.0f64.to_bits(), 0.0f64.to_bits(), 0.0f64.to_bits()),
         ((-0.0f64).to_bits(), 0.0f64.to_bits(), (-0.0f64).to_bits()),
-        ((-0.0f64).to_bits(), (-0.0f64).to_bits(), (-0.0f64).to_bits()),
-        (0.0f64.to_bits(), f64::from(f32::MAX).to_bits(), f64::from(f32::MAX).to_bits()),
-        (0.0f64.to_bits(), f64::from(1.0f32).to_bits(), f64::from(f32::MIN_POSITIVE).to_bits()),
-        (f64::from(2.0f32).to_bits(), f64::from(3.0f32).to_bits(), f64::from(-6.0f32).to_bits()),
-        (f64::from(2.0f32).to_bits(), f64::from(3.0f32).to_bits(), f64::from(6.0f32).to_bits()),
-        (f64::from(2.0f32.powi(-40)).to_bits(), f64::from(2.0f32.powi(-40)).to_bits(), f64::from(1.0f32).to_bits()),
-        (f64::from(-2.0f32.powi(-40)).to_bits(), f64::from(2.0f32.powi(-40)).to_bits(), f64::from(1.0f32).to_bits()),
-        (f64::from(2.0f32.powi(-40)).to_bits(), f64::from(2.0f32.powi(-40)).to_bits(), f64::from(-2.0f32).to_bits()),
-        (f64::from(1.0f32 + f32::EPSILON).to_bits(), f64::from(1.0f32 + f32::EPSILON).to_bits(), f64::from(2.0f32.powi(-24)).to_bits()),
-        (f64::from(2.0f32.powi(-100)).to_bits(), f64::from(-2.0f32.powi(-100)).to_bits(), f64::from(f32::MIN_POSITIVE * 2.0).to_bits()),
-        (f64::from(2.0f32.powi(-100)).to_bits(), f64::from(2.0f32.powi(-100)).to_bits(), f64::from(f32::MAX).to_bits()),
-        (f64::from(-2.0f32.powi(-100)).to_bits(), f64::from(2.0f32.powi(-100)).to_bits(), f64::from(f32::MAX).to_bits()),
-        (f64::from(f32::MAX).to_bits(), f64::from(2.0f32).to_bits(), f64::from(-f32::MAX).to_bits()),
-        (f64::from(f32::MIN_POSITIVE).to_bits(), f64::from(0.5f32).to_bits(), 0.0f64.to_bits()),
-        (f64::from(f32::INFINITY).to_bits(), 0.0f64.to_bits(), f64::from(1.0f32).to_bits()),
-        (f64::NAN.to_bits(), f64::from(1.0f32).to_bits(), f64::from(1.0f32).to_bits()),
+        (
+            (-0.0f64).to_bits(),
+            (-0.0f64).to_bits(),
+            (-0.0f64).to_bits(),
+        ),
+        (
+            0.0f64.to_bits(),
+            f64::from(f32::MAX).to_bits(),
+            f64::from(f32::MAX).to_bits(),
+        ),
+        (
+            0.0f64.to_bits(),
+            f64::from(1.0f32).to_bits(),
+            f64::from(f32::MIN_POSITIVE).to_bits(),
+        ),
+        (
+            f64::from(2.0f32).to_bits(),
+            f64::from(3.0f32).to_bits(),
+            f64::from(-6.0f32).to_bits(),
+        ),
+        (
+            f64::from(2.0f32).to_bits(),
+            f64::from(3.0f32).to_bits(),
+            f64::from(6.0f32).to_bits(),
+        ),
+        (
+            f64::from(2.0f32.powi(-40)).to_bits(),
+            f64::from(2.0f32.powi(-40)).to_bits(),
+            f64::from(1.0f32).to_bits(),
+        ),
+        (
+            f64::from(-2.0f32.powi(-40)).to_bits(),
+            f64::from(2.0f32.powi(-40)).to_bits(),
+            f64::from(1.0f32).to_bits(),
+        ),
+        (
+            f64::from(2.0f32.powi(-40)).to_bits(),
+            f64::from(2.0f32.powi(-40)).to_bits(),
+            f64::from(-2.0f32).to_bits(),
+        ),
+        (
+            f64::from(1.0f32 + f32::EPSILON).to_bits(),
+            f64::from(1.0f32 + f32::EPSILON).to_bits(),
+            f64::from(2.0f32.powi(-24)).to_bits(),
+        ),
+        (
+            f64::from(2.0f32.powi(-100)).to_bits(),
+            f64::from(-2.0f32.powi(-100)).to_bits(),
+            f64::from(f32::MIN_POSITIVE * 2.0).to_bits(),
+        ),
+        (
+            f64::from(2.0f32.powi(-100)).to_bits(),
+            f64::from(2.0f32.powi(-100)).to_bits(),
+            f64::from(f32::MAX).to_bits(),
+        ),
+        (
+            f64::from(-2.0f32.powi(-100)).to_bits(),
+            f64::from(2.0f32.powi(-100)).to_bits(),
+            f64::from(f32::MAX).to_bits(),
+        ),
+        (
+            f64::from(f32::MAX).to_bits(),
+            f64::from(2.0f32).to_bits(),
+            f64::from(-f32::MAX).to_bits(),
+        ),
+        (
+            f64::from(f32::MIN_POSITIVE).to_bits(),
+            f64::from(0.5f32).to_bits(),
+            0.0f64.to_bits(),
+        ),
+        (
+            f64::from(f32::INFINITY).to_bits(),
+            0.0f64.to_bits(),
+            f64::from(1.0f32).to_bits(),
+        ),
+        (
+            f64::NAN.to_bits(),
+            f64::from(1.0f32).to_bits(),
+            f64::from(1.0f32).to_bits(),
+        ),
     ];
     for &(a, c, b) in &targeted {
         for rn in 0u32..4 {
@@ -378,7 +456,12 @@ fn fast_single_mul_add_matches_the_software_reference() {
                     if fast {
                         assert_eq!(
                             (cpu.fpr[3], cpu.fpscr, cpu.cr, cpu.pc),
-                            (reference.fpr[3], reference.fpscr, reference.cr, reference.pc),
+                            (
+                                reference.fpr[3],
+                                reference.fpscr,
+                                reference.cr,
+                                reference.pc
+                            ),
                             "targeted rn={rn} sub={subtract_b} neg={negate_result} a={a:#018x} c={c:#018x} b={b:#018x}"
                         );
                     }
@@ -417,7 +500,12 @@ fn fast_single_mul_add_matches_the_software_reference() {
             fast_hits += 1;
             assert_eq!(
                 (cpu.fpr[3], cpu.fpscr, cpu.cr, cpu.pc),
-                (reference.fpr[3], reference.fpscr, reference.cr, reference.pc),
+                (
+                    reference.fpr[3],
+                    reference.fpscr,
+                    reference.cr,
+                    reference.pc
+                ),
                 "iter={i} sub={} neg={} a={a:#018x} c={c:#018x} b={b:#018x}",
                 control.subtract_b,
                 control.negate_result,
@@ -448,13 +536,28 @@ fn jit_single_mul_add_matches_interpreter_and_checks_msr_fp() {
         0x6000_0000,                 // nop
     ];
     let mut mem = PpcSectionMem::new();
-    mem.add_readonly_region(0x1000, code.into_iter().flat_map(u32::to_be_bytes).collect());
+    mem.add_readonly_region(
+        0x1000,
+        code.into_iter().flat_map(u32::to_be_bytes).collect(),
+    );
 
     let cases: [(u64, u64, u64); 4] = [
-        (f64::from(1.25f32).to_bits(), f64::from(-2.5f32).to_bits(), f64::from(3.75f32).to_bits()),
-        (f64::from(2.0f32).to_bits(), f64::from(-6.0f32).to_bits(), f64::from(3.0f32).to_bits()),
+        (
+            f64::from(1.25f32).to_bits(),
+            f64::from(-2.5f32).to_bits(),
+            f64::from(3.75f32).to_bits(),
+        ),
+        (
+            f64::from(2.0f32).to_bits(),
+            f64::from(-6.0f32).to_bits(),
+            f64::from(3.0f32).to_bits(),
+        ),
         (0.0f64.to_bits(), (-0.0f64).to_bits(), (-0.0f64).to_bits()),
-        (f64::from(f32::MAX).to_bits(), f64::from(f32::MAX).to_bits(), f64::from(2.0f32).to_bits()),
+        (
+            f64::from(f32::MAX).to_bits(),
+            f64::from(f32::MAX).to_bits(),
+            f64::from(2.0f32).to_bits(),
+        ),
     ];
     for rn in 0u32..4 {
         for &(a, b, c) in &cases {
@@ -478,7 +581,10 @@ fn jit_single_mul_add_matches_interpreter_and_checks_msr_fp() {
             }
             let r_interp = interp.run(&mut mem, 200, 0);
             let r_jit = jit.run(&mut mem, 200, 0);
-            assert_eq!(r_interp, r_jit, "rn={rn} a={a:#018x} b={b:#018x} c={c:#018x}");
+            assert_eq!(
+                r_interp, r_jit,
+                "rn={rn} a={a:#018x} b={b:#018x} c={c:#018x}"
+            );
             assert_eq!(
                 (&interp.fpr[4..8], interp.fpscr, interp.cr),
                 (&jit.fpr[4..8], jit.fpscr, jit.cr),
@@ -503,7 +609,10 @@ fn jit_single_mul_add_matches_interpreter_and_checks_msr_fp() {
     jit.fpr[1] = f64::from(1.0f32).to_bits();
     jit.fpr[2] = f64::from(2.0f32).to_bits();
     jit.fpr[3] = f64::from(3.0f32).to_bits();
-    assert_eq!(jit.run(&mut mem, 64, 0), PpcRunResult::Halted { pc: 0, cycles: 11 });
+    assert_eq!(
+        jit.run(&mut mem, 64, 0),
+        PpcRunResult::Halted { pc: 0, cycles: 11 }
+    );
     assert!(jit.jit_stats().blocks_compiled > 0);
     jit.pc = 0x1000;
     jit.lr = 0;
@@ -654,7 +763,12 @@ fn fsubs_int32_to_float_idiom_operates_on_full_double_operands() {
             reference.single_binary_reference(3, a, bias, FpBinaryOperation::Subtract, true);
             assert_eq!(
                 (fast.fpr[3], fast.fpscr, fast.cr, fast.pc),
-                (reference.fpr[3], reference.fpscr, reference.cr, reference.pc),
+                (
+                    reference.fpr[3],
+                    reference.fpscr,
+                    reference.cr,
+                    reference.pc
+                ),
                 "rn={rn} n={n}"
             );
             if rn == 0 {

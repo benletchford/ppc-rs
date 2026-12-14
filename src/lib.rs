@@ -1765,19 +1765,23 @@ impl PpcCpu {
         let (mut single, mut truncated_single) = if exact_trunc.value.is_zero() {
             let in_mode = zero_in_mode();
             let mut ignored = false;
-            let mut s: StatusAnd<ApSingle> =
-                in_mode.value.convert_r(self.fp_rounding_mode(), &mut ignored);
+            let mut s: StatusAnd<ApSingle> = in_mode
+                .value
+                .convert_r(self.fp_rounding_mode(), &mut ignored);
             s.status |= in_mode.status | extra_status;
-            let t: StatusAnd<ApSingle> =
-                exact_trunc.value.convert_r(ApRound::TowardZero, &mut ignored);
+            let t: StatusAnd<ApSingle> = exact_trunc
+                .value
+                .convert_r(ApRound::TowardZero, &mut ignored);
             (s, t.value)
         } else if !exact_trunc.value.is_finite() {
             let mut ignored = false;
-            let mut s: StatusAnd<ApSingle> =
-                exact_trunc.value.convert_r(self.fp_rounding_mode(), &mut ignored);
+            let mut s: StatusAnd<ApSingle> = exact_trunc
+                .value
+                .convert_r(self.fp_rounding_mode(), &mut ignored);
             s.status |= exact_trunc.status | extra_status;
-            let t: StatusAnd<ApSingle> =
-                exact_trunc.value.convert_r(ApRound::TowardZero, &mut ignored);
+            let t: StatusAnd<ApSingle> = exact_trunc
+                .value
+                .convert_r(ApRound::TowardZero, &mut ignored);
             (s, t.value)
         } else {
             let rto = if exact_trunc.status.contains(ApStatus::INEXACT) {
@@ -1803,8 +1807,8 @@ impl PpcCpu {
             .value
             .convert_r(ApRound::NearestTiesToEven, &mut ignored);
         let mut ignored_truncated = false;
-        let widened_truncated: StatusAnd<ApDouble> = truncated_single
-            .convert_r(ApRound::NearestTiesToEven, &mut ignored_truncated);
+        let widened_truncated: StatusAnd<ApDouble> =
+            truncated_single.convert_r(ApRound::NearestTiesToEven, &mut ignored_truncated);
         (
             StatusAnd {
                 status: single.status,
