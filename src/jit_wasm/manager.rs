@@ -369,6 +369,19 @@ impl WasmJitManager {
         );
     }
 
+    /// Release a failed or cancelled compile without installing a handle.
+    /// Late completions return [`WasmInstallOutcome::UnknownJob`].
+    pub fn cancel_compile(&mut self, job_id: u64) -> bool {
+        let Some(job) = self.pending.remove(&job_id) else {
+            return false;
+        };
+        if self.pending_by_entry.get(&job.entry_pc) == Some(&job_id) {
+            self.pending_by_entry.remove(&job.entry_pc);
+        }
+        self.ready_jobs.retain(|job| job.id != job_id);
+        true
+    }
+
     /// Attempt to validate and install a finished asynchronous compilation.
     ///
     /// Revalidates alignment policy, explicit invalidation flags, `code_epoch`,

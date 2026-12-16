@@ -973,3 +973,35 @@ fn trace_hook_mid_block_fault_surfaces_exact_ppc_run_result() {
     assert_eq!(actual_res, expected_res);
     assert_state_eq(&WasmCpuState::from_cpu(&cpu), &ref_cpu, "trace_hook fault");
 }
+
+#[test]
+fn cancelled_compile_releases_slot_and_ignores_late_completion() {
+    let mut mgr = WasmJitManager::new(WasmJitConfig {
+        hot_threshold: 1,
+        max_pending: 1,
+    });
+    let mut mem = PpcSectionMem::new();
+    let words = [0x3863_0001u32, 0x4200_fffcu32];
+    let pc = 0x1000;
+    mem.add_readonly_region(pc, words.iter().flat_map(|w| w.to_be_bytes()).collect());
+    let mut observe =
+        |mgr: &mut WasmJitManager| mgr.observe_block(&mut mem, pc, 0, &words, pc, Some(2), false);
+    observe(&mut mgr);
+    let first = mgr.take_pending_compiles().pop().unwrap();
+    assert!(mgr.cancel_compile(first.id));
+    assert!(!mgr.cancel_compile(first.id));
+    assert_eq!(mgr.pending_count(), 0);
+    for _ in 0..64 {
+        observe(&mut mgr);
+    }
+    let retry = mgr.take_pending_compiles().pop().unwrap();
+    assert_eq!(
+        mgr.complete_compile(first.id, WasmRegionHandle(1), &mut mem, false),
+        WasmInstallOutcome::UnknownJob
+    );
+    assert_eq!(mgr.pending_count(), 1);
+    assert!(matches!(
+        mgr.complete_compile(retry.id, WasmRegionHandle(2), &mut mem, false),
+        WasmInstallOutcome::Installed { .. }
+    ));
+}
