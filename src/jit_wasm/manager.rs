@@ -10,11 +10,23 @@ use std::collections::HashMap;
 use super::abi::{WASM_STOPPED, WasmCpuState, WasmExecCtx};
 use super::emit::compile_region;
 use crate::jit_region::{self, BuiltRegion};
-use crate::{PpcAlignmentPolicy, PpcCpu, PpcMemory};
+use crate::{PPC_BASIC_BLOCK_MAX_INSTRUCTIONS, PpcAlignmentPolicy, PpcCpu, PpcMemory};
 
 const DEFAULT_WASM_HOT_THRESHOLD: u32 = 64;
-const DEFAULT_WASM_MAX_PENDING: usize = 8;
+const DEFAULT_WASM_MAX_PENDING: usize = 32;
 const COVERED_HOT_FACTOR: u32 = 8;
+
+/// L1-resident direct-mapped filter for installed region entry PCs
+/// (8,192 × 4 B = 32 KiB, allocated lazily when the first region installs).
+const INSTALLED_FILTER_ENTRIES: usize = 1 << 13;
+const INSTALLED_FILTER_MASK: usize = INSTALLED_FILTER_ENTRIES - 1;
+const FILTER_EMPTY: u32 = 0;
+const FILTER_COLLISION: u32 = 1;
+
+/// Compact direct-mapped edge profiler table (16,384 × 20 B = 320 KiB,
+/// allocated lazily on first profiled block).
+const PROFILE_TABLE_ENTRIES: usize = 1 << 14;
+const PROFILE_TABLE_MASK: usize = PROFILE_TABLE_ENTRIES - 1;
 
 /// Configuration for [`WasmJitManager`].
 #[derive(Debug, Clone)]
@@ -98,17 +110,12 @@ pub struct WasmDispatch {
     pub entry_len: u32,
 }
 
-#[derive(Debug, Clone)]
-struct BlockProfile {
+#[derive(Debug, Clone, Copy, Default)]
+struct ProfileSlot {
     pc: u32,
-    len: u32,
-    token: u64,
-    epoch: u64,
-    words: Vec<u32>,
-    /// Recent outgoing successors `(pc, len)`, newest first.
-    links: [(u32, u32); 2],
-    /// Observed outgoing edges `(target_pc, count)`.
-    edges: [(u32, u32); 2],
+    edge_pc: [u32; 2],
+    edge_cnt: [u16; 2],
+    len: u8,
     covered: bool,
 }
 
@@ -139,7 +146,6 @@ struct InstalledRegion {
 #[derive(Debug, Clone, Copy)]
 struct ObservedBlock {
     pc: u32,
-    len: u32,
     time_base: u64,
 }
 
@@ -150,11 +156,12 @@ pub struct WasmJitManager {
     config: WasmJitConfig,
     stats: WasmJitStats,
     next_job_id: u64,
-    blocks: HashMap<u32, BlockProfile>,
+    profile: Vec<ProfileSlot>,
+    installed_filter: Vec<u32>,
+    installed: HashMap<u32, InstalledRegion>,
     pending: HashMap<u64, PendingRegion>,
     pending_by_entry: HashMap<u32, u64>,
     ready_jobs: Vec<WasmCompileJob>,
-    installed: HashMap<u32, InstalledRegion>,
     retired_handles: Vec<WasmRegionHandle>,
     last_observed: Option<ObservedBlock>,
     skip_pc_once: Option<u32>,
@@ -172,14 +179,70 @@ impl WasmJitManager {
             config,
             stats: WasmJitStats::default(),
             next_job_id: 1,
-            blocks: HashMap::new(),
+            profile: Vec::new(),
+            installed_filter: Vec::new(),
+            installed: HashMap::new(),
             pending: HashMap::new(),
             pending_by_entry: HashMap::new(),
             ready_jobs: Vec::new(),
-            installed: HashMap::new(),
             retired_handles: Vec::new(),
             last_observed: None,
             skip_pc_once: None,
+        }
+    }
+
+    #[inline]
+    fn profile_index(pc: u32) -> usize {
+        (((pc >> 2) ^ (pc >> 16)) as usize) & PROFILE_TABLE_MASK
+    }
+
+    #[inline]
+    fn filter_index(pc: u32) -> usize {
+        (((pc >> 2) ^ (pc >> 15)) as usize) & INSTALLED_FILTER_MASK
+    }
+
+    #[inline]
+    fn filter_tag(pc: u32) -> u32 {
+        // Valid PowerPC instruction addresses are 4-byte aligned, so `pc | 2`
+        // never collides with `FILTER_EMPTY` (0) or `FILTER_COLLISION` (1).
+        pc | 2
+    }
+
+    #[inline]
+    fn ensure_profile(&mut self) {
+        if self.profile.is_empty() {
+            self.profile = vec![ProfileSlot::default(); PROFILE_TABLE_ENTRIES];
+        }
+    }
+
+    fn record_installed_filter(&mut self, entry_pc: u32) {
+        if self.installed_filter.is_empty() {
+            self.installed_filter = vec![FILTER_EMPTY; INSTALLED_FILTER_ENTRIES];
+        }
+        let idx = Self::filter_index(entry_pc);
+        let tag = Self::filter_tag(entry_pc);
+        let slot = &mut self.installed_filter[idx];
+        if *slot == FILTER_EMPTY || *slot == tag {
+            *slot = tag;
+        } else {
+            *slot = FILTER_COLLISION;
+        }
+    }
+
+    fn rebuild_installed_filter(&mut self) {
+        if self.installed_filter.is_empty() {
+            return;
+        }
+        self.installed_filter.fill(FILTER_EMPTY);
+        for &entry_pc in self.installed.keys() {
+            let idx = Self::filter_index(entry_pc);
+            let tag = Self::filter_tag(entry_pc);
+            let slot = &mut self.installed_filter[idx];
+            if *slot == FILTER_EMPTY || *slot == tag {
+                *slot = tag;
+            } else {
+                *slot = FILTER_COLLISION;
+            }
         }
     }
 
@@ -220,10 +283,12 @@ impl WasmJitManager {
         for pending in self.pending.values_mut() {
             pending.invalidated = true;
         }
-        let old = std::mem::take(&mut self.installed);
-        for (_, region) in old {
-            self.retired_handles.push(region.handle);
+        for (_, old) in self.installed.drain() {
+            self.retired_handles.push(old.handle);
             self.stats.regions_invalidated += 1;
+        }
+        if !self.installed_filter.is_empty() {
+            self.installed_filter.fill(FILTER_EMPTY);
         }
         self.last_observed = None;
     }
@@ -243,17 +308,19 @@ impl WasmJitManager {
                 pending.invalidated = true;
             }
         }
-        let mut stale_entries = Vec::new();
-        for (&entry_pc, region) in &self.installed {
+        let mut removed_any = false;
+        self.installed.retain(|_, region| {
             if overlaps(region.lo, region.hi, &region.spans) {
-                stale_entries.push(entry_pc);
-            }
-        }
-        for entry_pc in stale_entries {
-            if let Some(region) = self.installed.remove(&entry_pc) {
                 self.retired_handles.push(region.handle);
                 self.stats.regions_invalidated += 1;
+                removed_any = true;
+                false
+            } else {
+                true
             }
+        });
+        if removed_any {
+            self.rebuild_installed_filter();
         }
         self.last_observed = None;
     }
@@ -266,19 +333,40 @@ impl WasmJitManager {
         &mut self,
         mem: &mut M,
         start_pc: u32,
-        token: u64,
+        _token: u64,
         words: &[u32],
         next_pc: u32,
         next_len: Option<u32>,
         emulate_data: bool,
     ) {
-        if words.is_empty() {
+        if words.is_empty() || words.len() > PPC_BASIC_BLOCK_MAX_INSTRUCTIONS {
             return;
         }
-        let epoch = mem.code_epoch().unwrap_or(0);
-        self.record_block(start_pc, token, epoch, words);
-        let next_len = next_len.or_else(|| self.blocks.get(&next_pc).map(|b| b.len));
-        self.record_edge_and_maybe_queue(mem, start_pc, next_pc, next_len, emulate_data);
+        self.ensure_profile();
+        if let Some(len) = next_len
+            && len > 0
+            && len <= PPC_BASIC_BLOCK_MAX_INSTRUCTIONS as u32
+        {
+            let next_idx = Self::profile_index(next_pc);
+            let next_slot = &mut self.profile[next_idx];
+            if next_slot.pc != next_pc || next_slot.len == 0 {
+                *next_slot = ProfileSlot {
+                    pc: next_pc,
+                    edge_pc: [0; 2],
+                    edge_cnt: [0; 2],
+                    len: len as u8,
+                    covered: false,
+                };
+            }
+        }
+        self.record_edge_and_maybe_queue(
+            mem,
+            start_pc,
+            words.len() as u8,
+            next_pc,
+            0,
+            emulate_data,
+        );
     }
 
     /// Attempt to validate and install a finished asynchronous compilation.
@@ -309,16 +397,18 @@ impl WasmJitManager {
             && jit_region::region_blocks_current(mem, &mut pending.blocks, current_epoch)
             && mem.code_epoch().unwrap_or(0) == current_epoch;
 
+        let entry_pc = pending.entry_pc;
         if !valid {
             self.stats.stale_discarded += 1;
-            if let Some(entry) = self.blocks.get_mut(&pending.entry_pc) {
-                entry.covered = false;
-                entry.edges = [(0, 0); 2];
+            if let Some(slot) = self.profile.get_mut(Self::profile_index(entry_pc))
+                && slot.pc == entry_pc
+            {
+                slot.covered = false;
+                slot.edge_cnt = [0; 2];
             }
             return WasmInstallOutcome::DiscardedStale;
         }
 
-        let entry_pc = pending.entry_pc;
         let replaced = self
             .installed
             .insert(
@@ -338,6 +428,7 @@ impl WasmJitManager {
                 self.retired_handles.push(old.handle);
                 old.handle
             });
+        self.record_installed_filter(entry_pc);
         self.stats.regions_installed += 1;
         WasmInstallOutcome::Installed {
             entry_pc,
@@ -362,36 +453,65 @@ impl WasmJitManager {
         return_pc: Option<u32>,
         current_emulate_data: bool,
     ) -> Option<WasmDispatch> {
+        if self.installed.is_empty() || (pc & 3) != 0 {
+            return None;
+        }
+        let filter_tag = self.installed_filter[Self::filter_index(pc)];
+        if filter_tag != Self::filter_tag(pc) && filter_tag != FILTER_COLLISION {
+            return None;
+        }
+        self.lookup_dispatch_hit(
+            pc,
+            mem,
+            halt_pc,
+            trap_base,
+            import_count,
+            return_pc,
+            current_emulate_data,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_dispatch_hit<M: PpcMemory + ?Sized>(
+        &mut self,
+        pc: u32,
+        mem: &mut M,
+        halt_pc: u32,
+        trap_base: u32,
+        import_count: u32,
+        return_pc: Option<u32>,
+        current_emulate_data: bool,
+    ) -> Option<WasmDispatch> {
+        let region = self.installed.get_mut(&pc)?;
         let epoch0 = mem.code_epoch().unwrap_or(0);
-        let needs_drop = {
-            let region = self.installed.get_mut(&pc)?;
-            if region.emulate_data != current_emulate_data || epoch0 == 0 {
-                true
-            } else if region.epoch != epoch0 {
-                let current = jit_region::region_blocks_current(mem, &mut region.blocks, epoch0)
-                    && mem.code_epoch().unwrap_or(0) == epoch0;
-                if current {
-                    region.epoch = epoch0;
-                    false
-                } else {
-                    true
-                }
-            } else {
+        let needs_drop = if region.emulate_data != current_emulate_data || epoch0 == 0 {
+            true
+        } else if region.epoch != epoch0 {
+            let current = jit_region::region_blocks_current(mem, &mut region.blocks, epoch0)
+                && mem.code_epoch().unwrap_or(0) == epoch0;
+            if current {
+                region.epoch = epoch0;
                 false
+            } else {
+                true
             }
+        } else {
+            false
         };
         if needs_drop {
             if let Some(old) = self.installed.remove(&pc) {
                 self.retired_handles.push(old.handle);
                 self.stats.regions_invalidated += 1;
             }
-            if let Some(entry) = self.blocks.get_mut(&pc) {
-                entry.covered = false;
-                entry.edges = [(0, 0); 2];
+            self.rebuild_installed_filter();
+            if let Some(slot) = self.profile.get_mut(Self::profile_index(pc))
+                && slot.pc == pc
+            {
+                slot.covered = false;
+                slot.edge_cnt = [0; 2];
             }
             return None;
         }
-        let region = self.installed.get(&pc)?;
         if !jit_region::region_clear(
             region.lo,
             region.hi,
@@ -413,11 +533,13 @@ impl WasmJitManager {
     /// Trace hook compatible with
     /// [`PpcCpu::run_with_imports_and_cycle_handler_and_trace`].
     ///
-    /// - Profiles executed basic-block edges and queues hot regions for
-    ///   asynchronous WebAssembly compilation while the interpreter keeps
-    ///   running.
-    /// - Dispatches installed, current, boundary-clear WebAssembly regions via
-    ///   `run_region` and applies updated architectural state back to `cpu`.
+    /// - Profiles executed basic-block edges using `PpcCpu`'s already-populated
+    ///   basic-block cache (zero duplicate guest memory scans on cold code) and
+    ///   queues hot regions for asynchronous WebAssembly compilation while the
+    ///   interpreter keeps running.
+    /// - Dispatches and chains installed, current, boundary-clear WebAssembly
+    ///   regions via `run_region` and applies updated architectural state back
+    ///   to `cpu`.
     /// - If a region stops mid-execution due to a fault/exception, applies the
     ///   exact completed prefix and returns so `PpcCpu` surfaces the exact
     ///   `PpcRunResult` on the next instruction.
@@ -430,158 +552,157 @@ impl WasmJitManager {
         halt_pc: u32,
         trap_base: u32,
         import_count: u32,
-        run_region: Run,
+        mut run_region: Run,
     ) -> Option<u64>
     where
         M: PpcMemory + ?Sized,
-        Run: FnOnce(WasmRegionHandle, &mut WasmCpuState, &mut WasmExecCtx, &mut M) -> u32,
+        Run: FnMut(
+            WasmRegionHandle,
+            &mut WasmCpuState,
+            &mut WasmExecCtx,
+            &mut PpcCpu,
+            &mut M,
+        ) -> u32,
     {
-        let emulate_data = cpu.alignment_policy == PpcAlignmentPolicy::EmulateData;
         let pc = cpu.pc;
+        let emulate_data = cpu.alignment_policy == PpcAlignmentPolicy::EmulateData;
 
-        // First scan/cache the incoming block if not yet known under current epoch
-        // so edge links from `last_observed -> pc` have `pc`'s length ready.
-        let current_len = self.ensure_block_profiled(mem, pc, import_count);
-
-        if let Some(prev) = self.last_observed.take()
-            && cpu.time_base() == prev.time_base.wrapping_add(u64::from(prev.len))
+        // Fast dispatch check: single L1-resident filter load on cold blocks.
+        let skip = self.skip_pc_once.is_some() && self.skip_pc_once.take() == Some(pc);
+        if !skip
+            && !self.installed.is_empty()
+            && let Some(first) = self.lookup_dispatch(
+                pc,
+                mem,
+                halt_pc,
+                trap_base,
+                import_count,
+                None,
+                emulate_data,
+            )
+            && remaining >= u64::from(first.entry_len)
         {
-            self.record_edge_and_maybe_queue(mem, prev.pc, pc, current_len, emulate_data);
-        }
-
-        if self.skip_pc_once.take() == Some(pc) {
-            return None;
-        }
-
-        if let Some(dispatch) = self.lookup_dispatch(
-            pc,
-            mem,
-            halt_pc,
-            trap_base,
-            import_count,
-            None,
-            emulate_data,
-        ) && remaining >= u64::from(dispatch.entry_len)
-        {
+            self.last_observed = None;
             let mut state = WasmCpuState::from_cpu(cpu);
-            let mut ctx = WasmExecCtx::new(remaining, 0, dispatch.epoch);
-            let raw = run_region(dispatch.handle, &mut state, &mut ctx, mem);
-            let stopped = (raw & WASM_STOPPED) != 0;
-            let completed = u64::from(raw & !WASM_STOPPED);
-            if stopped {
-                if completed == 0 {
-                    return None;
+            let mut ctx = WasmExecCtx::new(remaining, 0, first.epoch);
+            let mut dispatch = first;
+            let mut total = 0u64;
+            let mut runs = 0u64;
+            loop {
+                ctx.set_budget(remaining - total);
+                ctx.set_epoch(dispatch.epoch);
+                ctx.set_called_memory(false);
+                let raw = run_region(dispatch.handle, &mut state, &mut ctx, cpu, mem);
+                let stopped = (raw & WASM_STOPPED) != 0;
+                let completed = u64::from(raw & !WASM_STOPPED);
+                if completed > 0 {
+                    total += completed;
+                    runs += 1;
                 }
-                self.skip_pc_once = Some(state.pc());
-            } else if completed == 0 {
+                if stopped {
+                    if total == 0 {
+                        return None;
+                    }
+                    self.skip_pc_once = Some(state.pc());
+                    break;
+                }
+                if completed == 0 || total >= remaining {
+                    break;
+                }
+                let next_pc = state.pc();
+                if (next_pc & 3) != 0
+                    || next_pc == halt_pc
+                    || (import_count > 0
+                        && u64::from(next_pc.wrapping_sub(trap_base)) < u64::from(import_count) * 4)
+                {
+                    break;
+                }
+                let Some(next) = self.lookup_dispatch(
+                    next_pc,
+                    mem,
+                    halt_pc,
+                    trap_base,
+                    import_count,
+                    None,
+                    emulate_data,
+                ) else {
+                    break;
+                };
+                if remaining - total < u64::from(next.entry_len) {
+                    break;
+                }
+                dispatch = next;
+            }
+            if total == 0 {
                 return None;
             }
             state.apply_to_cpu(cpu);
-            self.stats.region_runs += 1;
-            self.stats.region_instructions += completed;
-            return Some(completed);
+            self.stats.region_runs += runs;
+            self.stats.region_instructions += total;
+            return Some(total);
         }
 
-        if let Some(len) = current_len {
-            self.last_observed = Some(ObservedBlock {
+        // Interpreter profiling path: reuse `PpcCpu`'s just-populated basic
+        // block length (zero duplicate guest memory reads or epoch checks).
+        let tb = cpu.time_base();
+        if let Some(prev) = self.last_observed.take()
+            && let Some(prev_len) = cpu.cached_basic_block_len(prev.pc)
+            && prev_len > 0
+            && tb == prev.time_base.wrapping_add(u64::from(prev_len))
+        {
+            self.ensure_profile();
+            self.record_edge_and_maybe_queue(
+                mem,
+                prev.pc,
+                prev_len,
                 pc,
-                len,
-                time_base: cpu.time_base(),
-            });
+                import_count,
+                emulate_data,
+            );
         }
+
+        self.last_observed = Some(ObservedBlock { pc, time_base: tb });
         None
     }
 
-    fn ensure_block_profiled<M: PpcMemory + ?Sized>(
-        &mut self,
-        mem: &mut M,
-        pc: u32,
-        import_count: u32,
-    ) -> Option<u32> {
-        let epoch0 = mem.code_epoch().unwrap_or(0);
-        if epoch0 != 0
-            && let Some(existing) = self.blocks.get(&pc)
-            && existing.epoch == epoch0
-        {
-            return Some(existing.len);
-        }
-        let (token, epoch, words) = PpcCpu::scan_basic_block(mem, pc, import_count)?;
-        let len = words.len() as u32;
-        self.record_block(pc, token, epoch, &words);
-        Some(len)
-    }
-
-    fn record_block(&mut self, start_pc: u32, token: u64, epoch: u64, words: &[u32]) {
-        let len = words.len() as u32;
-        if let Some(existing) = self.blocks.get_mut(&start_pc) {
-            if existing.len == len && existing.words.as_slice() == words {
-                existing.token = token;
-                existing.epoch = epoch;
-                return;
-            }
-            *existing = BlockProfile {
-                pc: start_pc,
-                len,
-                token,
-                epoch,
-                words: words.to_vec(),
-                links: [(0, 0); 2],
-                edges: [(0, 0); 2],
-                covered: false,
-            };
-            return;
-        }
-        self.blocks.insert(
-            start_pc,
-            BlockProfile {
-                pc: start_pc,
-                len,
-                token,
-                epoch,
-                words: words.to_vec(),
-                links: [(0, 0); 2],
-                edges: [(0, 0); 2],
-                covered: false,
-            },
-        );
-    }
-
+    #[inline]
     fn record_edge_and_maybe_queue<M: PpcMemory + ?Sized>(
         &mut self,
         mem: &mut M,
         from_pc: u32,
+        from_len: u8,
         to_pc: u32,
-        to_len: Option<u32>,
+        import_count: u32,
         emulate_data: bool,
     ) {
         let hot_threshold = self.config.hot_threshold;
-        let should_queue = {
-            let Some(slot) = self.blocks.get_mut(&from_pc) else {
+        let from_index = Self::profile_index(from_pc);
+        let slot = &mut self.profile[from_index];
+        if slot.pc != from_pc {
+            *slot = ProfileSlot {
+                pc: from_pc,
+                edge_pc: [to_pc, 0],
+                edge_cnt: [1, 0],
+                len: from_len,
+                covered: false,
+            };
+            if hot_threshold > 1 {
                 return;
-            };
-            if let Some(len) = to_len
-                && len > 0
-            {
-                if slot.links[0].0 == to_pc {
-                    slot.links[0].1 = len;
-                } else {
-                    slot.links[1] = slot.links[0];
-                    slot.links[0] = (to_pc, len);
-                }
             }
-
-            let edge = if let Some(edge) = slot
-                .edges
-                .iter_mut()
-                .find(|edge| edge.1 != 0 && edge.0 == to_pc)
-            {
-                edge
+        } else {
+            slot.len = from_len;
+            let idx = if slot.edge_cnt[0] != 0 && slot.edge_pc[0] == to_pc {
+                0
+            } else if slot.edge_cnt[1] != 0 && slot.edge_pc[1] == to_pc {
+                1
             } else {
-                let replace = usize::from(slot.edges[1].1 < slot.edges[0].1);
-                slot.edges[replace] = (to_pc, 0);
-                &mut slot.edges[replace]
+                let replace = usize::from(slot.edge_cnt[1] < slot.edge_cnt[0]);
+                slot.edge_pc[replace] = to_pc;
+                slot.edge_cnt[replace] = 0;
+                replace
             };
-            edge.1 = edge.1.saturating_add(1);
+            slot.edge_cnt[idx] = slot.edge_cnt[idx].saturating_add(1);
+            let count = u32::from(slot.edge_cnt[idx]);
             let trigger = if hot_threshold == u32::MAX {
                 0
             } else if slot.covered {
@@ -589,40 +710,41 @@ impl WasmJitManager {
             } else {
                 hot_threshold.max(1)
             };
-            trigger != 0 && edge.1 >= trigger
-        };
+            if trigger == 0 || count < trigger {
+                return;
+            }
+        }
 
-        if should_queue
+        if self.pending.len() < self.config.max_pending
             && !self.installed.contains_key(&from_pc)
             && !self.pending_by_entry.contains_key(&from_pc)
-            && self.pending.len() < self.config.max_pending
         {
-            self.try_queue_region(mem, from_pc, emulate_data);
+            self.try_queue_region(mem, from_pc, import_count, emulate_data);
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn try_queue_region<M: PpcMemory + ?Sized>(
         &mut self,
         mem: &mut M,
         root_pc: u32,
+        import_count: u32,
         emulate_data: bool,
     ) {
+        let root_index = Self::profile_index(root_pc);
         let epoch0 = mem.code_epoch().unwrap_or(0);
         if epoch0 == 0 {
-            if let Some(slot) = self.blocks.get_mut(&root_pc) {
-                slot.edges = [(0, 0); 2];
-            }
+            self.profile[root_index].edge_cnt = [0; 2];
             return;
         }
-        let current = |blocks: &HashMap<u32, BlockProfile>, mem: &mut M, pc: u32| {
-            let slot = blocks.get(&pc)?;
-            let token = jit_region::words_current(mem, slot.pc, slot.token, &slot.words)?;
-            Some((token, slot.words.clone()))
+        let scan_block = |mem: &mut M, pc: u32| -> Option<(u64, Vec<u32>)> {
+            let mut words = [0u32; PPC_BASIC_BLOCK_MAX_INSTRUCTIONS];
+            let (token, _epoch, len) = PpcCpu::scan_basic_block(mem, pc, import_count, &mut words)?;
+            Some((token, words[..usize::from(len)].to_vec()))
         };
-        let Some((root_token, root_words)) = current(&self.blocks, mem, root_pc) else {
-            if let Some(slot) = self.blocks.get_mut(&root_pc) {
-                slot.edges = [(0, 0); 2];
-            }
+        let Some((root_token, root_words)) = scan_block(mem, root_pc) else {
+            self.profile[root_index].edge_cnt = [0; 2];
             return;
         };
 
@@ -631,51 +753,80 @@ impl WasmJitManager {
             root_pc,
             root_token,
             root_words,
-            |pc| {
-                let slot = self.blocks.get(&pc)?;
-                let dominant = slot
-                    .edges
-                    .iter()
-                    .filter(|edge| edge.1 > 0)
-                    .max_by_key(|edge| edge.1)?;
-                slot.links.into_iter().find_map(|(link_pc, link_len)| {
-                    if link_len == 0 || link_pc != dominant.0 {
-                        return None;
+            |block_pc, emit| {
+                let slot = self.profile[Self::profile_index(block_pc)];
+                if slot.pc != block_pc {
+                    return;
+                }
+                // Follow all observed hot outgoing links (both arms of an
+                // if/else diamond inside a loop!), ordered hottest-first so
+                // dominant paths get priority under the 32-block cap.
+                let mut order = [
+                    (slot.edge_pc[0], slot.edge_cnt[0]),
+                    (slot.edge_pc[1], slot.edge_cnt[1]),
+                ];
+                if order[1].1 > order[0].1 {
+                    order.swap(0, 1);
+                }
+                for (edge_pc, count) in order {
+                    if count == 0 {
+                        continue;
                     }
-                    let target = self.blocks.get(&link_pc)?;
-                    (target.len == link_len).then_some((link_pc, link_pc, link_len))
-                })
-            },
-            |pc, emit| {
-                if let Some(slot) = self.blocks.get(&pc) {
-                    for (link_pc, link_len) in slot.links {
-                        emit(link_pc, link_len);
+                    let target = self.profile[Self::profile_index(edge_pc)];
+                    if target.pc == edge_pc && target.len > 0 {
+                        emit(edge_pc, edge_pc, u32::from(target.len));
                     }
                 }
             },
-            |pc, mem| current(&self.blocks, mem, pc),
+            |block_pc, emit| {
+                let slot = self.profile[Self::profile_index(block_pc)];
+                if slot.pc != block_pc {
+                    return;
+                }
+                for i in 0..2 {
+                    if slot.edge_cnt[i] == 0 {
+                        continue;
+                    }
+                    let edge_pc = slot.edge_pc[i];
+                    let target = self.profile[Self::profile_index(edge_pc)];
+                    if target.pc == edge_pc && target.len > 0 {
+                        emit(edge_pc, u32::from(target.len));
+                    }
+                }
+            },
+            |block_pc, mem| scan_block(mem, block_pc),
             mem,
         );
 
         let Some(built) = built else {
-            if let Some(slot) = self.blocks.get_mut(&root_pc) {
-                slot.edges = [(0, 0); 2];
-            }
+            let root = &mut self.profile[root_index];
+            root.covered = true;
+            root.edge_cnt = [0; 2];
             return;
         };
 
-        // Ensure code_epoch did not move while scanning the region's blocks.
-        if mem.code_epoch().unwrap_or(0) != epoch0 {
-            if let Some(slot) = self.blocks.get_mut(&root_pc) {
-                slot.edges = [(0, 0); 2];
-            }
+        // WebAssembly region dispatch crosses a JS/Wasm boundary and copies
+        // `WasmCpuState`, which only pays off when execution loops inside the
+        // region. Skip acyclic straight-line fragments so hot helper stubs
+        // stay in the interpreter's cached basic-block loop.
+        if !region_has_cycle(&built.spec) {
+            let root = &mut self.profile[root_index];
+            root.covered = true;
+            root.edge_cnt = [0; 2];
             return;
         }
 
-        for &pc in &built.keys {
-            if let Some(slot) = self.blocks.get_mut(&pc) {
+        // Ensure code_epoch did not move while scanning the region's blocks.
+        if mem.code_epoch().unwrap_or(0) != epoch0 {
+            self.profile[root_index].edge_cnt = [0; 2];
+            return;
+        }
+
+        for &block_pc in &built.keys {
+            let slot = &mut self.profile[Self::profile_index(block_pc)];
+            if slot.pc == block_pc {
                 slot.covered = true;
-                slot.edges = [(0, 0); 2];
+                slot.edge_cnt = [0; 2];
             }
         }
 
@@ -712,4 +863,45 @@ impl WasmJitManager {
             wasm_bytes,
         });
     }
+}
+
+/// Returns `true` if the region's in-region CFG contains at least one cycle
+/// (self-loop or multi-block loop).
+fn region_has_cycle(spec: &jit_region::RegionSpec) -> bool {
+    let n = spec.len().min(jit_region::REGION_MAX_BLOCKS);
+    if n == 0 {
+        return false;
+    }
+    let mut color = [0u8; jit_region::REGION_MAX_BLOCKS];
+    let mut stack = [(0usize, 0usize); jit_region::REGION_MAX_BLOCKS];
+    for start in 0..n {
+        if color[start] != 0 {
+            continue;
+        }
+        color[start] = 1;
+        stack[0] = (start, 0);
+        let mut sp = 1usize;
+        while sp > 0 {
+            let (node, edge_i) = stack[sp - 1];
+            let succs = &spec[node].2;
+            if edge_i < succs.len() {
+                stack[sp - 1].1 = edge_i + 1;
+                let next = succs[edge_i];
+                if next < n {
+                    if color[next] == 1 {
+                        return true;
+                    }
+                    if color[next] == 0 {
+                        color[next] = 1;
+                        stack[sp] = (next, 0);
+                        sp += 1;
+                    }
+                }
+            } else {
+                color[node] = 2;
+                sp -= 1;
+            }
+        }
+    }
+    false
 }

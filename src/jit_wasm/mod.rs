@@ -105,7 +105,7 @@ mod tests {
             0,
             |_, _, _, _| unreachable!(),
             |cpu, mem, rem, halt, trap, imp| {
-                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _| {
+                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
                     unreachable!("no region installed yet")
                 })
             },
@@ -129,7 +129,7 @@ mod tests {
             0,
             |_, _, _, _| unreachable!(),
             |cpu, mem, rem, halt, trap, imp| {
-                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _| {
+                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
                     unreachable!("still compiling")
                 })
             },
@@ -166,7 +166,7 @@ mod tests {
             0,
             |_, _, _, _| unreachable!(),
             |cpu, mem, rem, halt, trap, imp| {
-                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _| {
+                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
                     unreachable!("stale compile was discarded")
                 })
             },
@@ -255,7 +255,7 @@ mod tests {
             0,
             |_, _, _, _| unreachable!(),
             |cpu, mem, rem, halt, trap, imp| {
-                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _| {
+                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
                     unreachable!("uncacheable writable code must never compile")
                 })
             },
@@ -270,5 +270,159 @@ mod tests {
         assert_eq!(cpu.gpr[3], 10);
         assert_eq!(mgr.stats().regions_queued, 0);
         assert!(mgr.take_pending_compiles().is_empty());
+    }
+
+    #[test]
+    fn diamond_if_else_loop_compiles_both_arms_into_one_region() {
+        // Loop with an alternating if/else diamond:
+        // 0x1000: andi. r0, r4, 1
+        // 0x1004: beq   +12 (0x1010)
+        // 0x1008: addi  r3, r3, 1
+        // 0x100c: b     +8  (0x1014)
+        // 0x1010: addi  r3, r3, 2
+        // 0x1014: addi  r4, r4, 1
+        // 0x1018: bdnz  -24 (0x1000)
+        let words: [u32; 7] = [
+            0x7080_0001, // andi. r0, r4, 1
+            0x4182_000c, // beq 0x1010
+            0x3863_0001, // addi r3, r3, 1
+            0x4800_0008, // b 0x1014
+            0x3863_0002, // addi r3, r3, 2
+            0x3884_0001, // addi r4, r4, 1
+            0x4200_ffe8, // bdnz 0x1000
+        ];
+        let mut mem = PpcSectionMem::new();
+        mem.add_readonly_region(0x1000, words.iter().flat_map(|w| w.to_be_bytes()).collect());
+        let mut cpu = PpcCpu::new();
+        cpu.pc = 0x1000;
+        cpu.ctr = 20;
+        let mut mgr = WasmJitManager::new(WasmJitConfig {
+            hot_threshold: 4,
+            max_pending: 8,
+        });
+        let res = cpu.run_with_imports_and_cycle_handler_and_trace(
+            &mut mem,
+            1000,
+            0x101c,
+            0,
+            0,
+            |_, _, _, _| unreachable!(),
+            |cpu, mem, rem, halt, trap, imp| {
+                mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
+                    unreachable!("not installed during profiling")
+                })
+            },
+        );
+        assert!(matches!(res, PpcRunResult::Halted { pc: 0x101c, .. }));
+        assert_eq!(cpu.gpr[3], 30); // 10 * 2 + 10 * 1
+        let jobs = mgr.take_pending_compiles();
+        assert_eq!(
+            jobs.len(),
+            1,
+            "both arms of the diamond loop must be folded into a single region"
+        );
+        wasmparser::Validator::new()
+            .validate_all(&jobs[0].wasm_bytes)
+            .expect("diamond region must validate");
+    }
+
+    #[test]
+    fn acyclic_straight_line_blocks_are_skipped_by_cycle_gate() {
+        // Straight-line 2-block sequence with no loop back-edge:
+        // 0x1000: addi r3, r3, 1; b 0x1008
+        // 0x1008: addi r3, r3, 2; blr
+        let words: [u32; 4] = [0x3863_0001, 0x4800_0004, 0x3863_0002, 0x4e80_0020];
+        let mut mem = PpcSectionMem::new();
+        mem.add_readonly_region(0x1000, words.iter().flat_map(|w| w.to_be_bytes()).collect());
+        let token = mem.instruction_cache_token(0x1000).unwrap();
+        let mut mgr = WasmJitManager::new(WasmJitConfig {
+            hot_threshold: 2,
+            max_pending: 4,
+        });
+        for _ in 0..8 {
+            mgr.observe_block(
+                &mut mem,
+                0x1000,
+                token,
+                &words[0..2],
+                0x1008,
+                Some(2),
+                false,
+            );
+            mgr.observe_block(&mut mem, 0x1008, token, &words[2..4], 0x2000, None, false);
+        }
+        assert_eq!(mgr.stats().regions_queued, 0);
+        assert!(mgr.take_pending_compiles().is_empty());
+    }
+
+    #[test]
+    fn trace_hook_chains_adjacent_installed_regions_under_one_transfer() {
+        let loop1: [u32; 2] = [0x3863_0001, 0x4200_fffc];
+        let loop2: [u32; 2] = [0x3884_0001, 0x4200_fffc];
+        let mut mem = PpcSectionMem::new();
+        mem.add_readonly_region(0x1000, loop1.iter().flat_map(|w| w.to_be_bytes()).collect());
+        mem.add_readonly_region(0x2000, loop2.iter().flat_map(|w| w.to_be_bytes()).collect());
+        let tok1 = mem.instruction_cache_token(0x1000).unwrap();
+        let tok2 = mem.instruction_cache_token(0x2000).unwrap();
+        let mut mgr = WasmJitManager::new(WasmJitConfig {
+            hot_threshold: 1,
+            max_pending: 4,
+        });
+        mgr.observe_block(&mut mem, 0x1000, tok1, &loop1, 0x1000, Some(2), false);
+        mgr.observe_block(&mut mem, 0x2000, tok2, &loop2, 0x2000, Some(2), false);
+        let jobs = mgr.take_pending_compiles();
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(
+            mgr.complete_compile(jobs[0].id, WasmRegionHandle(1), &mut mem, false),
+            WasmInstallOutcome::Installed {
+                entry_pc: 0x1000,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mgr.complete_compile(jobs[1].id, WasmRegionHandle(2), &mut mem, false),
+            WasmInstallOutcome::Installed {
+                entry_pc: 0x2000,
+                ..
+            }
+        ));
+
+        let mut cpu = PpcCpu::new();
+        cpu.pc = 0x1000;
+        let mut dispatched = Vec::new();
+        let completed = mgr.trace_hook(
+            &mut cpu,
+            &mut mem,
+            100,
+            0x3000,
+            0,
+            0,
+            |handle, state, _, _, _| {
+                dispatched.push(handle);
+                let bytes = state.as_bytes_mut();
+                match handle {
+                    WasmRegionHandle(1) => {
+                        bytes[WasmCpuState::OFF_PC as usize..WasmCpuState::OFF_PC as usize + 4]
+                            .copy_from_slice(&0x2000u32.to_le_bytes());
+                        bytes[3 * 4..3 * 4 + 4].copy_from_slice(&5u32.to_le_bytes());
+                        10
+                    }
+                    WasmRegionHandle(2) => {
+                        bytes[WasmCpuState::OFF_PC as usize..WasmCpuState::OFF_PC as usize + 4]
+                            .copy_from_slice(&0x3000u32.to_le_bytes());
+                        bytes[4 * 4..4 * 4 + 4].copy_from_slice(&7u32.to_le_bytes());
+                        14
+                    }
+                    _ => unreachable!(),
+                }
+            },
+        );
+        assert_eq!(completed, Some(24));
+        assert_eq!(dispatched, vec![WasmRegionHandle(1), WasmRegionHandle(2)]);
+        assert_eq!(cpu.pc, 0x3000);
+        assert_eq!(cpu.gpr[3], 5);
+        assert_eq!(cpu.gpr[4], 7);
+        assert_eq!(mgr.stats().region_runs, 2);
+        assert_eq!(mgr.stats().region_instructions, 24);
     }
 }

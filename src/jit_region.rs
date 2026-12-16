@@ -112,18 +112,18 @@ pub(crate) fn region_clear(
         })
 }
 
-/// Discover a hot region starting at `root_key` along each block's dominant
-/// outgoing edge, validating every included block against `mem`.
+/// Discover a hot region starting at `root_key` by BFS over `expand_successors`,
+/// validating every included block against `mem`.
 ///
 /// Returns `None` if no in-region edges exist (for example, a single straight
 /// block with no loop or in-region successor).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_region<K, M, Dom, Links, Cur>(
+pub(crate) fn build_region<K, M, Expand, Links, Cur>(
     root_key: K,
     root_pc: u32,
     root_token: u64,
     root_words: Vec<u32>,
-    mut dominant_successor: Dom,
+    mut expand_successors: Expand,
     mut known_links: Links,
     mut current_block: Cur,
     mem: &mut M,
@@ -131,7 +131,7 @@ pub(crate) fn build_region<K, M, Dom, Links, Cur>(
 where
     K: Copy + Eq,
     M: PpcMemory + ?Sized,
-    Dom: FnMut(K) -> Option<(K, u32, u32)>,
+    Expand: FnMut(K, &mut dyn FnMut(K, u32, u32)),
     Links: FnMut(K, &mut dyn FnMut(u32, u32)),
     Cur: FnMut(K, &mut M) -> Option<(u64, Vec<u32>)>,
 {
@@ -139,18 +139,24 @@ where
         vec![(root_key, root_pc, root_token, root_words)];
     let mut instructions = blocks[0].3.len();
     let mut next = 0;
+    let mut candidates: Vec<(K, u32, u32)> = Vec::new();
     while next < blocks.len() {
         let key = blocks[next].0;
-        if let Some((target_key, target_pc, target_len)) = dominant_successor(key)
-            && target_len > 0
-            && !blocks.iter().any(|block| block.0 == target_key)
-            && blocks.len() < REGION_MAX_BLOCKS
-            && instructions + target_len as usize <= REGION_MAX_INSTRUCTIONS
-            && let Some((token, words)) = current_block(target_key, mem)
-            && words.len() == target_len as usize
-        {
-            blocks.push((target_key, target_pc, token, words));
-            instructions += target_len as usize;
+        candidates.clear();
+        expand_successors(key, &mut |target_key, target_pc, target_len| {
+            candidates.push((target_key, target_pc, target_len));
+        });
+        for &(target_key, target_pc, target_len) in &candidates {
+            if target_len > 0
+                && !blocks.iter().any(|block| block.0 == target_key)
+                && blocks.len() < REGION_MAX_BLOCKS
+                && instructions + target_len as usize <= REGION_MAX_INSTRUCTIONS
+                && let Some((token, words)) = current_block(target_key, mem)
+                && words.len() == target_len as usize
+            {
+                blocks.push((target_key, target_pc, token, words));
+                instructions += target_len as usize;
+            }
         }
         next += 1;
     }

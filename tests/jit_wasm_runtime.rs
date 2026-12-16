@@ -574,7 +574,7 @@ fn async_compile_continues_interpreting_and_discards_stale_module_in_node() {
         0,
         |_, _, _, _| unreachable!(),
         |cpu, mem, rem, halt, trap, imp| {
-            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _| {
+            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
                 unreachable!("not installed yet")
             })
         },
@@ -599,7 +599,7 @@ fn async_compile_continues_interpreting_and_discards_stale_module_in_node() {
         0,
         |_, _, _, _| unreachable!(),
         |cpu, mem, rem, halt, trap, imp| {
-            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _| {
+            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
                 unreachable!("still in flight")
             })
         },
@@ -629,7 +629,7 @@ fn async_compile_continues_interpreting_and_discards_stale_module_in_node() {
         0,
         |_, _, _, _| unreachable!(),
         |cpu, mem, rem, halt, trap, imp| {
-            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _| {
+            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
                 unreachable!("v2 not installed yet")
             })
         },
@@ -656,7 +656,7 @@ fn async_compile_continues_interpreting_and_discards_stale_module_in_node() {
         0,
         |_, _, _, _| unreachable!(),
         |cpu, mem, rem, halt, trap, imp| {
-            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |handle, state, ctx, mem| {
+            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |handle, state, ctx, _, mem| {
                 assert_eq!(handle, WasmRegionHandle(1));
                 let mut guest = vec![0u8; 4096];
                 for (i, b) in guest.iter_mut().enumerate() {
@@ -905,7 +905,7 @@ fn trace_hook_mid_block_fault_surfaces_exact_ppc_run_result() {
         0,
         |_, _, _, _| unreachable!(),
         |cpu, mem, rem, halt, trap, imp| {
-            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _| {
+            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, _, _, _, _| {
                 unreachable!("not installed yet")
             })
         },
@@ -945,7 +945,7 @@ fn trace_hook_mid_block_fault_surfaces_exact_ppc_run_result() {
         0,
         |_, _, _, _| unreachable!(),
         |cpu, mem, rem, halt, trap, imp| {
-            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, state, ctx, _| {
+            mgr.trace_hook(cpu, mem, rem, halt, trap, imp, |_, state, ctx, _, _| {
                 wasm_calls += 1;
                 let budget = u64::from_le_bytes(ctx.as_bytes()[0..8].try_into().unwrap());
                 let payload = format!(

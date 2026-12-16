@@ -691,14 +691,17 @@ impl PpcCpu {
             root_pc,
             root_token,
             root_words,
-            |t| {
+            |t, emit| {
                 let slot = &self.jit_table[t];
-                let dominant = slot
+                let Some(dominant) = slot
                     .edges
                     .iter()
                     .filter(|edge| edge.1 > 0)
-                    .max_by_key(|edge| edge.1)?;
-                slot.links.into_iter().find_map(|link| {
+                    .max_by_key(|edge| edge.1)
+                else {
+                    return;
+                };
+                if let Some((target_index, pc, len)) = slot.links.into_iter().find_map(|link| {
                     if link.len == 0 || link.pc != dominant.0 {
                         return None;
                     }
@@ -709,7 +712,9 @@ impl PpcCpu {
                         link.pc,
                         link.len,
                     ))
-                })
+                }) {
+                    emit(target_index, pc, len);
+                }
             },
             |t, emit| {
                 for link in self.jit_table[t].links {
