@@ -850,21 +850,32 @@ impl Emitter<'_, '_> {
                 let swapped = self.b.ins().bswap(raw);
                 let single = self.b.ins().bitcast(types::F32, MemFlags::new(), swapped);
                 let widened = self.b.ins().fpromote(types::F64, single);
-                self.b.ins().store(Self::flags(), widened, self.cpu, fpr_off);
+                self.b
+                    .ins()
+                    .store(Self::flags(), widened, self.cpu, fpr_off);
                 self.b.ins().jump(done, &[]);
             }
             FpAccess::StoreDouble => {
-                let value = self.b.ins().load(types::I64, Self::flags(), self.cpu, fpr_off);
+                let value = self
+                    .b
+                    .ins()
+                    .load(types::I64, Self::flags(), self.cpu, fpr_off);
                 let swapped = self.b.ins().bswap(value);
                 self.b.ins().store(memory, swapped, address, 0);
                 self.b.ins().jump(done, &[]);
             }
             FpAccess::StoreSingle => {
-                let bits = self.b.ins().load(types::I64, Self::flags(), self.cpu, fpr_off);
+                let bits = self
+                    .b
+                    .ins()
+                    .load(types::I64, Self::flags(), self.cpu, fpr_off);
                 let exp_raw = self.b.ins().ushr_imm(bits, 52);
                 let exp = self.b.ins().band_imm(exp_raw, 0x7ff);
                 let exp_shifted = self.b.ins().iadd_imm(exp, -897);
-                let exp_ok = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, exp_shifted, 254);
+                let exp_ok = self
+                    .b
+                    .ins()
+                    .icmp_imm(IntCC::UnsignedLessThan, exp_shifted, 254);
                 let low_mant = self.b.ins().band_imm(bits, 0x1fff_ffff);
                 let low_zero = self.b.ins().icmp_imm(IntCC::Equal, low_mant, 0);
                 let normal_single = self.b.ins().band(exp_ok, low_zero);
@@ -992,44 +1003,60 @@ impl Emitter<'_, '_> {
             PpcInstr::Fcmpu { bf, fra, frb } => {
                 self.double_op(index, pc, bf, fra, frb, 4, false);
             }
-            PpcInstr::Fmr { frt, frb, rc: false } => {
+            PpcInstr::Fmr {
+                frt,
+                frb,
+                rc: false,
+            } => {
                 self.ensure_fp_available(index, pc);
-                let bits = self
-                    .b
-                    .ins()
-                    .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
+                let bits =
+                    self.b
+                        .ins()
+                        .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
                 self.b
                     .ins()
                     .store(Self::flags(), bits, self.cpu, Self::fpr_offset(frt));
             }
-            PpcInstr::Fneg { frt, frb, rc: false } => {
+            PpcInstr::Fneg {
+                frt,
+                frb,
+                rc: false,
+            } => {
                 self.ensure_fp_available(index, pc);
-                let bits = self
-                    .b
-                    .ins()
-                    .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
+                let bits =
+                    self.b
+                        .ins()
+                        .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
                 let negated = self.b.ins().bxor_imm(bits, (1u64 << 63) as i64);
                 self.b
                     .ins()
                     .store(Self::flags(), negated, self.cpu, Self::fpr_offset(frt));
             }
-            PpcInstr::Fabs { frt, frb, rc: false } => {
+            PpcInstr::Fabs {
+                frt,
+                frb,
+                rc: false,
+            } => {
                 self.ensure_fp_available(index, pc);
-                let bits = self
-                    .b
-                    .ins()
-                    .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
+                let bits =
+                    self.b
+                        .ins()
+                        .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
                 let cleared = self.b.ins().band_imm(bits, (!(1u64 << 63)) as i64);
                 self.b
                     .ins()
                     .store(Self::flags(), cleared, self.cpu, Self::fpr_offset(frt));
             }
-            PpcInstr::Fnabs { frt, frb, rc: false } => {
+            PpcInstr::Fnabs {
+                frt,
+                frb,
+                rc: false,
+            } => {
                 self.ensure_fp_available(index, pc);
-                let bits = self
-                    .b
-                    .ins()
-                    .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
+                let bits =
+                    self.b
+                        .ins()
+                        .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
                 let set = self.b.ins().bor_imm(bits, (1u64 << 63) as i64);
                 self.b
                     .ins()

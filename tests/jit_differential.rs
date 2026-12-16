@@ -1786,22 +1786,22 @@ fn jit_fp_direct_tlb_moves_and_fcmpu_match_interpreter() {
     // - fcmpu (0) on cr3
     // - live GPR r5 + CR0 preserved across fadds/fmadds
     let program: Vec<u32> = vec![
-        d_form(14, 5, 0, 123),        // addi r5, 0, 123
-        d_form(48, 1, 3, 0),          // lfs f1, 0(r3)
-        d_form(48, 2, 3, 4),          // lfs f2, 4(r3)
-        a_single(3, 1, 2, 0, 21, 0),  // fadds f3, f1, f2 (rc=0; r5 stays cached)
-        d_form(52, 3, 4, 0),          // stfs f3, 0(r4)
-        x_fp(4, 0, 1, 72, 0),         // fmr f4, f1
-        x_fp(5, 0, 1, 40, 0),         // fneg f5, f1
-        x_fp(6, 0, 5, 264, 0),        // fabs f6, f5
-        x_fp(7, 0, 6, 136, 0),        // fnabs f7, f6
-        x_fp(3 << 2, 1, 2, 0, 0),     // fcmpu cr3, f1, f2
-        d_form(50, 8, 3, 8),          // lfd f8, 8(r3)
-        d_form(54, 8, 4, 8),          // stfd f8, 8(r4)
-        d_form(52, 8, 4, 16),         // stfs f8, 16(r4) (double -> single slow path when non-exact)
-        d_form(49, 9, 3, 16),         // lfsu f9, 16(r3)
-        d_form(53, 9, 4, 20),         // stfsu f9, 20(r4)
-        d_form(14, 5, 5, 1),          // addi r5, r5, 1 (uses cached r5!)
+        d_form(14, 5, 0, 123),       // addi r5, 0, 123
+        d_form(48, 1, 3, 0),         // lfs f1, 0(r3)
+        d_form(48, 2, 3, 4),         // lfs f2, 4(r3)
+        a_single(3, 1, 2, 0, 21, 0), // fadds f3, f1, f2 (rc=0; r5 stays cached)
+        d_form(52, 3, 4, 0),         // stfs f3, 0(r4)
+        x_fp(4, 0, 1, 72, 0),        // fmr f4, f1
+        x_fp(5, 0, 1, 40, 0),        // fneg f5, f1
+        x_fp(6, 0, 5, 264, 0),       // fabs f6, f5
+        x_fp(7, 0, 6, 136, 0),       // fnabs f7, f6
+        x_fp(3 << 2, 1, 2, 0, 0),    // fcmpu cr3, f1, f2
+        d_form(50, 8, 3, 8),         // lfd f8, 8(r3)
+        d_form(54, 8, 4, 8),         // stfd f8, 8(r4)
+        d_form(52, 8, 4, 16),        // stfs f8, 16(r4) (double -> single slow path when non-exact)
+        d_form(49, 9, 3, 16),        // lfsu f9, 16(r3)
+        d_form(53, 9, 4, 20),        // stfsu f9, 20(r4)
+        d_form(14, 5, 5, 1),         // addi r5, r5, 1 (uses cached r5!)
         blr,
     ];
 
@@ -1813,14 +1813,22 @@ fn jit_fp_direct_tlb_moves_and_fcmpu_match_interpreter() {
     // Diverse single + double test vectors including normals, ±0.0, subnormals,
     // infinities, qNaN, sNaN, and non-exact doubles requiring rounding in stfs.
     let test_cases: &[(u32, u32, u64, u32)] = &[
-        (1.5f32.to_bits(), (-2.25f32).to_bits(), 3.141592653589793f64.to_bits(), 0x0000_0000),
+        (
+            1.5f32.to_bits(),
+            (-2.25f32).to_bits(),
+            3.141592653589793f64.to_bits(),
+            0x0000_0000,
+        ),
         (0x8000_0000, 0x0000_0000, 0x8000_0000_0000_0000, 0x3f80_0000),
         (0x0000_0001, 0x007f_ffff, 0x380f_ffff_e000_0000, 0x7f7f_ffff),
         (0x7f80_0000, 0xff80_0000, 0x47f0_0000_0000_0000, 0x7f80_0001),
         (0x7fc0_1234, 0xff80_0001, 0x3ff0_0000_0000_0001, 0x0080_0000),
     ];
 
-    for policy in [ppc::PpcAlignmentPolicy::Trap, ppc::PpcAlignmentPolicy::EmulateData] {
+    for policy in [
+        ppc::PpcAlignmentPolicy::Trap,
+        ppc::PpcAlignmentPolicy::EmulateData,
+    ] {
         let mut interp = PpcCpu::new();
         interp.alignment_policy = policy;
         let mut jit = PpcCpu::new();
@@ -1859,13 +1867,33 @@ fn jit_fp_direct_tlb_moves_and_fcmpu_match_interpreter() {
                     cpu.cr = 0;
                     cpu.fpscr = 0;
                 }
-                let r_i = interp.run_with_imports(&mut interp_mem, 64, HALT, 0, 0, |_, _, _| unreachable!());
-                let r_j = jit.run_with_imports(&mut jit_mem, 64, HALT, 0, 0, |_, _, _| unreachable!());
+                let r_i = interp.run_with_imports(
+                    &mut interp_mem,
+                    64,
+                    HALT,
+                    0,
+                    0,
+                    |_, _, _| unreachable!(),
+                );
+                let r_j =
+                    jit.run_with_imports(&mut jit_mem, 64, HALT, 0, 0, |_, _, _| unreachable!());
                 assert_eq!(r_i, r_j, "policy={policy:?} pass={pass} case={ci}");
-                assert_eq!(interp.gpr, jit.gpr, "gpr mismatch policy={policy:?} pass={pass} case={ci}");
-                assert_eq!(interp.fpr, jit.fpr, "fpr mismatch policy={policy:?} pass={pass} case={ci}");
-                assert_eq!(interp.cr, jit.cr, "cr mismatch policy={policy:?} pass={pass} case={ci}");
-                assert_eq!(interp.fpscr, jit.fpscr, "fpscr mismatch policy={policy:?} pass={pass} case={ci}");
+                assert_eq!(
+                    interp.gpr, jit.gpr,
+                    "gpr mismatch policy={policy:?} pass={pass} case={ci}"
+                );
+                assert_eq!(
+                    interp.fpr, jit.fpr,
+                    "fpr mismatch policy={policy:?} pass={pass} case={ci}"
+                );
+                assert_eq!(
+                    interp.cr, jit.cr,
+                    "cr mismatch policy={policy:?} pass={pass} case={ci}"
+                );
+                assert_eq!(
+                    interp.fpscr, jit.fpscr,
+                    "fpscr mismatch policy={policy:?} pass={pass} case={ci}"
+                );
                 for off in (0..32u32).step_by(4) {
                     assert_eq!(
                         interp_mem.read_u32_be(DATA + 64 + off),
