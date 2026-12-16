@@ -1816,7 +1816,7 @@ fn jit_fp_direct_tlb_moves_and_fcmpu_match_interpreter() {
         (
             1.5f32.to_bits(),
             (-2.25f32).to_bits(),
-            3.141592653589793f64.to_bits(),
+            std::f64::consts::PI.to_bits(),
             0x0000_0000,
         ),
         (0x8000_0000, 0x0000_0000, 0x8000_0000_0000_0000, 0x3f80_0000),
