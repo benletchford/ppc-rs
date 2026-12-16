@@ -1803,7 +1803,10 @@ fn retired_jit_modules_remain_executable_after_module_rotation() {
             let result = cpu.run_with_imports(&mut mem, 16, HALT, 0, 0, |_, _, _| unreachable!());
             assert_eq!(
                 result,
-                PpcRunResult::Halted { pc: HALT, cycles: 2 },
+                PpcRunResult::Halted {
+                    pc: HALT,
+                    cycles: 2
+                },
                 "pass={pass} block={i}"
             );
             assert_eq!(cpu.gpr[3], 1000 + i + 1, "pass={pass} block={i}");

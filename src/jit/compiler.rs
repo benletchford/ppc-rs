@@ -372,7 +372,9 @@ impl Compiler {
                 .declare_function(name, Linkage::Local, &self.signature)
                 .ok()?
         } else {
-            self.module.declare_anonymous_function(&self.signature).ok()?
+            self.module
+                .declare_anonymous_function(&self.signature)
+                .ok()?
         };
         self.module.define_function(id, &mut self.ctx).ok()?;
         let compiled = self.ctx.compiled_code()?;
