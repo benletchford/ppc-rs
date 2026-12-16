@@ -2568,6 +2568,15 @@ mod sqrt;
 #[cfg(feature = "trace-wasm")]
 pub mod trace_wasm;
 
+#[cfg(any(
+    all(feature = "jit", not(target_family = "wasm")),
+    feature = "jit-wasm"
+))]
+mod jit_region;
+
+#[cfg(feature = "jit-wasm")]
+pub mod jit_wasm;
+
 #[cfg(feature = "jit")]
 mod jit;
 #[cfg(feature = "jit")]
@@ -3064,6 +3073,58 @@ impl PpcCpu {
                 | PpcInstr::Stfiwx { .. }
                 | PpcInstr::Dcbz { .. })
         )
+    }
+
+    /// Scan one basic block starting at `start_pc` into `words_out` using the
+    /// same block boundaries as [`Self::run_cached_basic_block`]. Returns
+    /// `(memory_token, stable_code_epoch, len)`.
+    #[cfg(feature = "jit-wasm")]
+    pub(crate) fn scan_basic_block<M: PpcMemory + ?Sized>(
+        mem: &mut M,
+        start_pc: u32,
+        import_count: u32,
+        words_out: &mut [u32; PPC_BASIC_BLOCK_MAX_INSTRUCTIONS],
+    ) -> Option<(u64, u64, u8)> {
+        let memory_token = mem.instruction_cache_token(start_pc)?;
+        let epoch0 = mem.code_epoch().unwrap_or(0);
+        let mut len = 0usize;
+        let mut pc = start_pc;
+        while len < PPC_BASIC_BLOCK_MAX_INSTRUCTIONS
+            && (len == 0 || mem.instruction_cache_token(pc) == Some(memory_token))
+        {
+            let Some(word) = mem.read_instruction_u32_be(pc) else {
+                break;
+            };
+            if import_count > 0 && (word & 0xffff_0000) == 0x8182_0000 {
+                break;
+            }
+            words_out[len] = word;
+            len += 1;
+            if Self::instruction_ends_basic_block(word) || Self::instruction_may_write_memory(word)
+            {
+                break;
+            }
+            pc = pc.wrapping_add(4);
+        }
+        if len == 0 {
+            return None;
+        }
+        let epoch = if epoch0 != 0 && mem.code_epoch().unwrap_or(0) == epoch0 {
+            epoch0
+        } else {
+            0
+        };
+        Some((memory_token, epoch, len as u8))
+    }
+
+    /// Return the cached basic-block length at `start_pc` from
+    /// `self.basic_block_cache`, if present, without reading guest memory.
+    #[cfg(feature = "jit-wasm")]
+    #[inline]
+    pub(crate) fn cached_basic_block_len(&self, start_pc: u32) -> Option<u8> {
+        let idx = Self::basic_block_cache_index(start_pc);
+        let entry = self.basic_block_cache.get(idx)?.as_ref()?;
+        (entry.start_pc == start_pc).then_some(entry.len)
     }
 
     /// Move the cached block at `cache_index` (shown to be unchanged) to

@@ -128,9 +128,6 @@ impl<M: PpcMemory + ?Sized> DirectStep<'_, M> {
     }
 }
 
-/// Region size limits.
-const PPC_JIT_REGION_MAX_BLOCKS: usize = 32;
-const PPC_JIT_REGION_MAX_INSTRUCTIONS: usize = 512;
 /// A block already taken into a region needs this many times the hot
 /// threshold in standalone runs to start a region of its own.
 const PPC_JIT_COVERED_HOT_FACTOR: u32 = 8;
@@ -465,11 +462,15 @@ impl PpcCpu {
         limits: &PpcJitLimits,
         return_pc: Option<u32>,
     ) -> bool {
-        Self::jit_span_clear(region.lo, region.hi, limits, return_pc)
-            || region
-                .spans
-                .iter()
-                .all(|&(lo, hi)| Self::jit_span_clear(lo, hi, limits, return_pc))
+        crate::jit_region::region_clear(
+            region.lo,
+            region.hi,
+            &region.spans,
+            limits.halt_pc,
+            limits.trap_base,
+            limits.import_count,
+            return_pc,
+        )
     }
 
     /// Whether native code covering guest code `[lo, hi)` may run without
@@ -477,13 +478,14 @@ impl PpcCpu {
     /// PC inside it (their PCs do not change while native code runs).
     #[inline]
     fn jit_span_clear(lo: u32, hi: u32, limits: &PpcJitLimits, return_pc: Option<u32>) -> bool {
-        let inside =
-            |target: u32| (target & 3) == 0 && target.wrapping_sub(lo) < hi.wrapping_sub(lo);
-        let trap_end = limits
-            .trap_base
-            .wrapping_add(limits.import_count.wrapping_mul(4));
-        let traps = limits.import_count > 0 && limits.trap_base < hi && trap_end > lo;
-        !(inside(limits.halt_pc) || traps || return_pc.is_some_and(inside))
+        crate::jit_region::span_clear(
+            lo,
+            hi,
+            limits.halt_pc,
+            limits.trap_base,
+            limits.import_count,
+            return_pc,
+        )
     }
 
     /// Native entry point, JIT table index and current code epoch for the
@@ -675,88 +677,64 @@ impl PpcCpu {
             Some((token, words.to_vec()))
         };
         let (root_pc, root_len) = (root.start_pc, root.len);
-        let Some(root_block) = current(self, mem, index) else {
+        let Some((root_token, root_words)) = current(self, mem, index) else {
             jit::diag::root_stale(root_pc);
             self.jit_table[index].edges = [(0, 0); 2];
             return;
         };
-        // (table index, pc, token, words)
-        let mut blocks = vec![(index, root_pc, root_block.0, root_block.1)];
-        let mut instructions = root_len as usize;
-        let mut next = 0;
-        while next < blocks.len() {
-            let slot = &self.jit_table[blocks[next].0];
-            let dominant = slot
-                .edges
-                .iter()
-                .filter(|edge| edge.1 > 0)
-                .max_by_key(|edge| edge.1);
-            for link in slot
-                .links
-                .into_iter()
-                .filter(|link| dominant.is_some_and(|edge| edge.0 == link.pc))
-            {
-                if link.len == 0 {
-                    continue;
-                }
-                let t = Self::jit_table_index(link.pc);
-                let target = &self.jit_table[t];
-                if target.start_pc != link.pc
-                    || target.len != link.len
-                    || blocks.iter().any(|block| block.0 == t)
-                    || blocks.len() >= PPC_JIT_REGION_MAX_BLOCKS
-                    || instructions + link.len as usize > PPC_JIT_REGION_MAX_INSTRUCTIONS
-                {
-                    continue;
-                }
-                let Some((token, words)) = current(self, mem, t) else {
-                    continue;
-                };
-                blocks.push((t, link.pc, token, words));
-                instructions += link.len as usize;
-            }
-            next += 1;
-        }
-        let mut spec: jit::RegionSpec = Vec::with_capacity(blocks.len());
-        let (mut lo, mut hi) = (u32::MAX, 0u32);
-        let mut spans = Vec::with_capacity(blocks.len());
-        let mut region_blocks = Vec::with_capacity(blocks.len());
-        let mut edges = 0;
-        for (t, pc, token, words) in &blocks {
-            let mut successors: Vec<usize> = Vec::new();
-            for link in self.jit_table[*t].links {
-                if link.len == 0 {
-                    continue;
-                }
-                let position = blocks
-                    .iter()
-                    .position(|block| block.1 == link.pc && block.3.len() == link.len as usize);
-                if let Some(position) = position
-                    && !successors.contains(&position)
-                {
-                    successors.push(position);
-                }
-            }
-            edges += successors.len();
-            let end = pc.saturating_add(words.len() as u32 * 4);
-            lo = lo.min(*pc);
-            hi = hi.max(end);
-            spans.push((*pc, end));
-            region_blocks.push((*pc, *token, words.clone()));
-            spec.push((*pc, words.clone(), successors));
-        }
-        if edges == 0 {
-            jit::diag::count(jit::diag::Event::FormNoEdges);
+        if root_words.len() != root_len as usize {
             self.jit_table[index].edges = [(0, 0); 2];
             return;
         }
+        let Some(built) = crate::jit_region::build_region(
+            index,
+            root_pc,
+            root_token,
+            root_words,
+            |t, emit| {
+                let slot = &self.jit_table[t];
+                let Some(dominant) = slot
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.1 > 0)
+                    .max_by_key(|edge| edge.1)
+                else {
+                    return;
+                };
+                if let Some((target_index, pc, len)) = slot.links.into_iter().find_map(|link| {
+                    if link.len == 0 || link.pc != dominant.0 {
+                        return None;
+                    }
+                    let target_index = Self::jit_table_index(link.pc);
+                    let target = &self.jit_table[target_index];
+                    (target.start_pc == link.pc && target.len == link.len).then_some((
+                        target_index,
+                        link.pc,
+                        link.len,
+                    ))
+                }) {
+                    emit(target_index, pc, len);
+                }
+            },
+            |t, emit| {
+                for link in self.jit_table[t].links {
+                    emit(link.pc, link.len);
+                }
+            },
+            |t, mem| current(self, mem, t),
+            mem,
+        ) else {
+            jit::diag::count(jit::diag::Event::FormNoEdges);
+            self.jit_table[index].edges = [(0, 0); 2];
+            return;
+        };
         jit::diag::formed(root_pc);
-        for (t, ..) in &blocks {
+        for t in &built.keys {
             let slot = &mut self.jit_table[*t];
             slot.covered = true;
             slot.edges = [(0, 0); 2];
         }
-        let (code, ticket) = match jit.request_region(spec) {
+        let (code, ticket) = match jit.request_region(built.spec) {
             jit::JitRequest::Ready(ready) => (ready.unwrap_or(jit::JIT_DECLINED), None),
             jit::JitRequest::Pending(ticket) => (0, Some(ticket)),
         };
@@ -765,10 +743,10 @@ impl PpcCpu {
             code,
             ticket,
             epoch,
-            lo,
-            hi,
-            spans,
-            blocks: region_blocks,
+            lo: built.lo,
+            hi: built.hi,
+            spans: built.spans,
+            blocks: built.blocks,
         }));
         if pending {
             self.jit_pending_regions.push(index);
@@ -785,14 +763,8 @@ impl PpcCpu {
         region: &mut PpcJitRegion,
         epoch: u64,
     ) -> bool {
-        if epoch == 0 {
+        if !crate::jit_region::region_blocks_current(mem, &mut region.blocks, epoch) {
             return false;
-        }
-        for (pc, token, words) in region.blocks.iter_mut() {
-            match Self::jit_words_current(mem, *pc, *token, words) {
-                Some(now) => *token = now,
-                None => return false,
-            }
         }
         region.epoch = epoch;
         true
@@ -805,22 +777,7 @@ impl PpcCpu {
         token: u64,
         words: &[u32],
     ) -> Option<u64> {
-        let global = mem.global_instruction_cache_token();
-        if global == Some(token) {
-            return Some(token);
-        }
-        let page = mem.instruction_cache_token(pc);
-        if page == Some(token) {
-            return Some(token);
-        }
-        let now = page.or(global)?;
-        words
-            .iter()
-            .enumerate()
-            .all(|(index, &word)| {
-                mem.read_instruction_u32_be(pc.wrapping_add(index as u32 * 4)) == Some(word)
-            })
-            .then_some(now)
+        crate::jit_region::words_current(mem, pc, token, words)
     }
 
     /// Pick up regions the background compiler has finished.
