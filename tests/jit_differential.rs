@@ -1761,3 +1761,58 @@ fn fp_and_malformed_parity_across_step_blocks_and_jit() {
         }
     }
 }
+
+#[test]
+fn retired_jit_modules_remain_executable_after_module_rotation() {
+    // Compile 150 distinct blocks (exceeding FUNCTIONS_PER_MODULE = 64 twice)
+    // and then re-execute blocks from the earliest retired module alongside the
+    // newest active module to verify retired JITModule executable pages remain
+    // valid for the lifetime of the engine.
+    const BLOCK_COUNT: u32 = 150;
+    const CODE: u32 = 0x0010_0000;
+    const HALT: u32 = 0x0020_0000;
+
+    let mut code = Vec::with_capacity(BLOCK_COUNT as usize * 8);
+    for i in 0..BLOCK_COUNT {
+        // addi r3, r3, (i + 1); blr
+        let addi = (14u32 << 26) | (3 << 21) | (3 << 16) | ((i + 1) & 0xffff);
+        let blr = 0x4e80_0020u32;
+        code.extend_from_slice(&addi.to_be_bytes());
+        code.extend_from_slice(&blr.to_be_bytes());
+    }
+
+    let mut mem = PpcSectionMem::new();
+    mem.add_readonly_region(CODE, code);
+
+    let mut cpu = PpcCpu::new();
+    cpu.enable_jit(PpcJitConfig {
+        threshold: 0,
+        jitdump: false,
+        background: false,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Pass 0: compile and execute all 150 blocks across multiple rotated modules.
+    // Pass 1: re-execute all 150 blocks (including blocks 0..128 in retired modules).
+    for pass in 0..2 {
+        for i in 0..BLOCK_COUNT {
+            cpu.gpr[3] = 1000;
+            cpu.lr = HALT;
+            cpu.pc = CODE + i * 8;
+            let result = cpu.run_with_imports(&mut mem, 16, HALT, 0, 0, |_, _, _| unreachable!());
+            assert_eq!(
+                result,
+                PpcRunResult::Halted {
+                    pc: HALT,
+                    cycles: 2
+                },
+                "pass={pass} block={i}"
+            );
+            assert_eq!(cpu.gpr[3], 1000 + i + 1, "pass={pass} block={i}");
+        }
+    }
+    let stats = cpu.jit_stats();
+    assert_eq!(stats.blocks_compiled, u64::from(BLOCK_COUNT));
+    assert_eq!(stats.block_runs, 2 * u64::from(BLOCK_COUNT));
+}
