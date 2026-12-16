@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use cranelift_codegen::Context;
 use cranelift_codegen::ir::{AbiParam, Signature, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -16,6 +17,11 @@ use super::PpcJitConfig;
 
 /// Maximum number of native functions (blocks and regions) one engine creates.
 const MAX_BLOCKS: u32 = 1 << 20;
+
+/// Rotate the active [`JITModule`] after this many functions so
+/// `finalize_definitions()` stays O(1) instead of re-sorting every previously
+/// compiled function in the engine.
+const FUNCTIONS_PER_MODULE: u32 = 64;
 
 /// Native code for a block being compiled in the background: `0` while
 /// pending, [`JIT_DECLINED`] if the compiler declined it, else the entry point.
@@ -224,6 +230,11 @@ impl JitShared {
 
 struct Compiler {
     module: JITModule,
+    retired_modules: Vec<JITModule>,
+    module_count: u32,
+    verify: bool,
+    ctx: Context,
+    builder_ctx: FunctionBuilderContext,
     count: u32,
     blocks: HashMap<(u32, Vec<u32>), Option<usize>>,
     regions: HashMap<RegionSpec, Option<usize>>,
@@ -234,19 +245,22 @@ struct Compiler {
 }
 
 impl Compiler {
-    fn new(config: &PpcJitConfig, emulate_data: bool) -> Result<Self, String> {
+    fn build_module(verify: bool) -> Result<JITModule, String> {
         let builder = JITBuilder::with_flags(
             &[
-                (
-                    "enable_verifier",
-                    if config.verify { "true" } else { "false" },
-                ),
+                ("enable_verifier", if verify { "true" } else { "false" }),
                 ("opt_level", "speed"),
             ],
             default_libcall_names(),
         )
         .map_err(|error| error.to_string())?;
-        let module = JITModule::new(builder);
+        Ok(JITModule::new(builder))
+    }
+
+    fn new(config: &PpcJitConfig, emulate_data: bool) -> Result<Self, String> {
+        let verify = config.verify;
+        let module = Self::build_module(verify)?;
+        let ctx = module.make_context();
         let target = module.target_config();
         let ptr = target.pointer_type();
         let mut signature = Signature::new(target.default_call_conv);
@@ -264,6 +278,11 @@ impl Compiler {
             .flatten();
         Ok(Self {
             module,
+            retired_modules: Vec::new(),
+            module_count: 0,
+            verify,
+            ctx,
+            builder_ctx: FunctionBuilderContext::new(),
             count: 0,
             blocks: HashMap::new(),
             regions: HashMap::new(),
@@ -282,16 +301,14 @@ impl Compiler {
         let code = if self.count >= MAX_BLOCKS {
             None
         } else {
-            let instrs = listing(pc, words);
+            let dump_info = self
+                .block_dump
+                .is_some()
+                .then(|| (jitdump::block_name(pc), listing(pc, words)));
             let emulate_data = self.emulate_data;
-            self.compile_uncached(
-                false,
-                &jitdump::block_name(pc),
-                &instrs,
-                |b, call_conv, ptr| {
-                    emit::build(b, call_conv, ptr, pc, words, emulate_data);
-                },
-            )
+            self.compile_uncached(false, dump_info.as_ref(), |b, call_conv, ptr| {
+                emit::build(b, call_conv, ptr, pc, words, emulate_data);
+            })
         };
         self.blocks.insert(key, code);
         code
@@ -304,10 +321,13 @@ impl Compiler {
         let code = if self.count >= MAX_BLOCKS || region.is_empty() {
             None
         } else {
-            let instrs: Vec<(u32, u32)> = region
-                .iter()
-                .flat_map(|(pc, words, _)| listing(*pc, words))
-                .collect();
+            let dump_info = self.region_dump.is_some().then(|| {
+                let instrs: Vec<(u32, u32)> = region
+                    .iter()
+                    .flat_map(|(pc, words, _)| listing(*pc, words))
+                    .collect();
+                (jitdump::region_name(region[0].0, region.len()), instrs)
+            });
             let blocks: Vec<emit::RegionBlock<'_>> = region
                 .iter()
                 .map(|(pc, words, successors)| emit::RegionBlock {
@@ -316,9 +336,8 @@ impl Compiler {
                     successors: successors.clone(),
                 })
                 .collect();
-            let name = jitdump::region_name(region[0].0, region.len());
             let emulate_data = self.emulate_data;
-            self.compile_uncached(true, &name, &instrs, |b, call_conv, ptr| {
+            self.compile_uncached(true, dump_info.as_ref(), |b, call_conv, ptr| {
                 emit::build_region(b, call_conv, ptr, &blocks, emulate_data);
             })
         };
@@ -329,27 +348,34 @@ impl Compiler {
     fn compile_uncached(
         &mut self,
         hot: bool,
-        name: &str,
-        instrs: &[(u32, u32)],
+        dump_info: Option<&(String, Vec<(u32, u32)>)>,
         emit: impl FnOnce(&mut FunctionBuilder<'_>, cranelift_codegen::isa::CallConv, types::Type),
     ) -> Option<usize> {
+        if self.module_count >= FUNCTIONS_PER_MODULE {
+            let next = Self::build_module(self.verify).ok()?;
+            let prev = std::mem::replace(&mut self.module, next);
+            self.retired_modules.push(prev);
+            self.module_count = 0;
+        }
         let ptr = self.module.target_config().pointer_type();
         let call_conv = self.module.target_config().default_call_conv;
-        let mut ctx = self.module.make_context();
-        ctx.func.signature = self.signature.clone();
-        let mut builder_ctx = FunctionBuilderContext::new();
+        self.module.clear_context(&mut self.ctx);
+        self.ctx.func.signature = self.signature.clone();
         {
-            let mut b = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+            let mut b = FunctionBuilder::new(&mut self.ctx.func, &mut self.builder_ctx);
             emit(&mut b, call_conv, ptr);
             b.seal_all_blocks();
             b.finalize();
         }
-        let id = self
-            .module
-            .declare_function(name, Linkage::Local, &self.signature)
-            .ok()?;
-        self.module.define_function(id, &mut ctx).ok()?;
-        let compiled = ctx.compiled_code()?;
+        let id = if let Some((name, _)) = dump_info {
+            self.module
+                .declare_function(name, Linkage::Local, &self.signature)
+                .ok()?
+        } else {
+            self.module.declare_anonymous_function(&self.signature).ok()?
+        };
+        self.module.define_function(id, &mut self.ctx).ok()?;
+        let compiled = self.ctx.compiled_code()?;
         let size = compiled.code_buffer().len();
         let dump = if hot {
             &mut self.region_dump
@@ -372,9 +398,12 @@ impl Compiler {
             locations.into_iter().collect::<Vec<_>>()
         });
         self.module.finalize_definitions().ok()?;
+        self.module_count += 1;
         self.count += 1;
         let code = self.module.get_finalized_function(id);
-        if let (Some(dump), Some(locations)) = (dump.as_mut(), locations) {
+        if let (Some(dump), Some(locations), Some((name, instrs))) =
+            (dump.as_mut(), locations, dump_info)
+        {
             // SAFETY: `code` points at `size` bytes of finalized machine code.
             let bytes = unsafe { std::slice::from_raw_parts(code, size) };
             dump.record(name, instrs, &locations, bytes);
