@@ -44,8 +44,8 @@ const FP_REGISTER_MASK: u32 = 31;
 const FP_A_SHIFT: u32 = 5;
 const FP_B_SHIFT: u32 = 10;
 const FP_OPERATION_SHIFT: u32 = 15;
-const FP_OPERATION_MASK: u32 = 3;
-const FP_RECORD_BIT: u32 = 1 << 17;
+const FP_OPERATION_MASK: u32 = 7;
+const FP_RECORD_BIT: u32 = 1 << 18;
 
 // Compact argument for single-precision multiply-add (`fmadds`/`fmsubs`/
 // `fnmadds`/`fnmsubs`).
@@ -134,7 +134,7 @@ pub(super) extern "C" fn double_op(ctx: *mut JitCtx, fields: u32, pc: u32) -> u6
             2 => {
                 cpu.execute_fp_compare(dest, a, b, true);
             }
-            _ => {
+            3 => {
                 let round = cpu.fp_rounding_mode();
                 if let Some(value) = cpu
                     .fast_convert_to_i32(b, round)
@@ -144,8 +144,22 @@ pub(super) extern "C" fn double_op(ctx: *mut JitCtx, fields: u32, pc: u32) -> u6
                 }
                 cpu.finish_fp_record(rc);
             }
+            _ => {
+                cpu.execute_fp_compare(dest, a, b, false);
+            }
         }
         0
+    })
+}
+
+/// Report a Floating-Point Unavailable exception at `pc`.
+pub(super) extern "C" fn fp_unavailable(ctx: *mut JitCtx, _unused: u32, pc: u32) -> u64 {
+    guard(ctx, Some(pc), |ctx| {
+        stop(
+            ctx,
+            pc,
+            PpcStepResult::Exception(PpcException::FloatingPointUnavailable),
+        )
     })
 }
 
@@ -325,7 +339,7 @@ store_helper!(sth, 2, |mem, ea, value| mem.write_u16_be(ea, value as u16));
 store_helper!(stw, 4, |mem, ea, value| mem.write_u32_be(ea, value));
 
 macro_rules! fp_helper {
-    ($name:ident, $size:expr, $access:ident, |$cpu:ident, $mem:ident, $ea:ident, $fr:ident| $body:expr) => {
+    ($name:ident, $size:expr, $access:ident, $tlb_fill:ident, |$cpu:ident, $mem:ident, $ea:ident, $fr:ident| $body:expr) => {
         /// Floating-point load/store; the FPR is read or written in place.
         pub(super) extern "C" fn $name(ctx: *mut JitCtx, $ea: u32, $fr: u32, pc: u32) -> u64 {
             guard(ctx, Some(pc), |ctx| {
@@ -344,7 +358,11 @@ macro_rules! fp_helper {
                 }
                 let $fr = $fr as usize;
                 match $body {
-                    Some(()) => 0,
+                    Some(()) => {
+                        // SAFETY: see `load_helper!`.
+                        unsafe { (*ctx.tlb).$tlb_fill(&mut *ctx.mem, $ea) };
+                        0
+                    }
                     None => stop(
                         ctx,
                         pc,
@@ -359,13 +377,13 @@ macro_rules! fp_helper {
     };
 }
 
-fp_helper!(lfs, 4, Load, |cpu, mem, ea, fr| mem
+fp_helper!(lfs, 4, Load, fill, |cpu, mem, ea, fr| mem
     .read_u32_be(ea)
     .map(|bits| cpu.fpr[fr] = (f32::from_bits(bits) as f64).to_bits()));
-fp_helper!(lfd, 8, Load, |cpu, mem, ea, fr| mem
+fp_helper!(lfd, 8, Load, fill, |cpu, mem, ea, fr| mem
     .read_u64_be(ea)
     .map(|bits| cpu.fpr[fr] = bits));
-fp_helper!(stfs, 4, Store, |cpu, mem, ea, fr| mem
+fp_helper!(stfs, 4, Store, fill_write, |cpu, mem, ea, fr| mem
     .write_u32_be(ea, cpu.fp_single_bits(cpu.fpr[fr])));
-fp_helper!(stfd, 8, Store, |cpu, mem, ea, fr| mem
+fp_helper!(stfd, 8, Store, fill_write, |cpu, mem, ea, fr| mem
     .write_u64_be(ea, cpu.fpr[fr]));

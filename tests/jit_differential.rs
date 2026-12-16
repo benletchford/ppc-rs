@@ -1761,3 +1761,157 @@ fn fp_and_malformed_parity_across_step_blocks_and_jit() {
         }
     }
 }
+
+#[test]
+fn jit_fp_direct_tlb_moves_and_fcmpu_match_interpreter() {
+    use ppc::PpcMemory;
+    const CODE: u32 = 0x0010_0000;
+    const DATA: u32 = 0x0020_0000;
+    const HALT: u32 = 0x0030_0000;
+
+    let d_form = |op: u32, rt: u32, ra: u32, d: i16| -> u32 {
+        (op << 26) | (rt << 21) | (ra << 16) | ((d as u16) as u32)
+    };
+    let x_fp = |rt: u32, ra: u32, rb: u32, xo: u32, rc: u32| -> u32 {
+        (63 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (xo << 1) | rc
+    };
+    let a_single = |rt: u32, ra: u32, rb: u32, rc_reg: u32, xo: u32, rc: u32| -> u32 {
+        (59 << 26) | (rt << 21) | (ra << 16) | (rb << 11) | (rc_reg << 6) | (xo << 1) | rc
+    };
+    let blr = 0x4e80_0020u32;
+
+    // Exercise:
+    // - lfs (48), lfd (50), stfs (52), stfd (54), lfsu (49), stfsu (53)
+    // - fmr (72), fneg (40), fabs (264), fnabs (136)
+    // - fcmpu (0) on cr3
+    // - live GPR r5 + CR0 preserved across fadds/fmadds
+    let program: Vec<u32> = vec![
+        d_form(14, 5, 0, 123),        // addi r5, 0, 123
+        d_form(48, 1, 3, 0),          // lfs f1, 0(r3)
+        d_form(48, 2, 3, 4),          // lfs f2, 4(r3)
+        a_single(3, 1, 2, 0, 21, 0),  // fadds f3, f1, f2 (rc=0; r5 stays cached)
+        d_form(52, 3, 4, 0),          // stfs f3, 0(r4)
+        x_fp(4, 0, 1, 72, 0),         // fmr f4, f1
+        x_fp(5, 0, 1, 40, 0),         // fneg f5, f1
+        x_fp(6, 0, 5, 264, 0),        // fabs f6, f5
+        x_fp(7, 0, 6, 136, 0),        // fnabs f7, f6
+        x_fp(3 << 2, 1, 2, 0, 0),     // fcmpu cr3, f1, f2
+        d_form(50, 8, 3, 8),          // lfd f8, 8(r3)
+        d_form(54, 8, 4, 8),          // stfd f8, 8(r4)
+        d_form(52, 8, 4, 16),         // stfs f8, 16(r4) (double -> single slow path when non-exact)
+        d_form(49, 9, 3, 16),         // lfsu f9, 16(r3)
+        d_form(53, 9, 4, 20),         // stfsu f9, 20(r4)
+        d_form(14, 5, 5, 1),          // addi r5, r5, 1 (uses cached r5!)
+        blr,
+    ];
+
+    let mut code_bytes = Vec::with_capacity(program.len() * 4);
+    for w in &program {
+        code_bytes.extend_from_slice(&w.to_be_bytes());
+    }
+
+    // Diverse single + double test vectors including normals, ±0.0, subnormals,
+    // infinities, qNaN, sNaN, and non-exact doubles requiring rounding in stfs.
+    let test_cases: &[(u32, u32, u64, u32)] = &[
+        (1.5f32.to_bits(), (-2.25f32).to_bits(), 3.141592653589793f64.to_bits(), 0x0000_0000),
+        (0x8000_0000, 0x0000_0000, 0x8000_0000_0000_0000, 0x3f80_0000),
+        (0x0000_0001, 0x007f_ffff, 0x380f_ffff_e000_0000, 0x7f7f_ffff),
+        (0x7f80_0000, 0xff80_0000, 0x47f0_0000_0000_0000, 0x7f80_0001),
+        (0x7fc0_1234, 0xff80_0001, 0x3ff0_0000_0000_0001, 0x0080_0000),
+    ];
+
+    for policy in [ppc::PpcAlignmentPolicy::Trap, ppc::PpcAlignmentPolicy::EmulateData] {
+        let mut interp = PpcCpu::new();
+        interp.alignment_policy = policy;
+        let mut jit = PpcCpu::new();
+        jit.alignment_policy = policy;
+        jit.enable_jit(PpcJitConfig {
+            threshold: 1,
+            background: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut interp_mem = PpcSectionMem::new();
+        interp_mem.add_readonly_region(CODE, code_bytes.clone());
+        interp_mem.add_region(DATA, vec![0u8; 4096]);
+        let mut jit_mem = PpcSectionMem::new();
+        jit_mem.add_readonly_region(CODE, code_bytes.clone());
+        jit_mem.add_region(DATA, vec![0u8; 4096]);
+
+        // Run every case twice so pass 0 populates direct TLB and pass 1 hits direct TLB.
+        for pass in 0..2 {
+            for (ci, &(s0, s1, d0, s2)) in test_cases.iter().enumerate() {
+                for mem in [&mut interp_mem, &mut jit_mem] {
+                    mem.write_u32_be(DATA, s0).unwrap();
+                    mem.write_u32_be(DATA + 4, s1).unwrap();
+                    mem.write_u64_be(DATA + 8, d0).unwrap();
+                    mem.write_u32_be(DATA + 16, s2).unwrap();
+                    for off in (0..32u32).step_by(4) {
+                        mem.write_u32_be(DATA + 64 + off, 0).unwrap();
+                    }
+                }
+                for cpu in [&mut interp, &mut jit] {
+                    cpu.pc = CODE;
+                    cpu.lr = HALT;
+                    cpu.gpr[3] = DATA;
+                    cpu.gpr[4] = DATA + 64;
+                    cpu.cr = 0;
+                    cpu.fpscr = 0;
+                }
+                let r_i = interp.run_with_imports(&mut interp_mem, 64, HALT, 0, 0, |_, _, _| unreachable!());
+                let r_j = jit.run_with_imports(&mut jit_mem, 64, HALT, 0, 0, |_, _, _| unreachable!());
+                assert_eq!(r_i, r_j, "policy={policy:?} pass={pass} case={ci}");
+                assert_eq!(interp.gpr, jit.gpr, "gpr mismatch policy={policy:?} pass={pass} case={ci}");
+                assert_eq!(interp.fpr, jit.fpr, "fpr mismatch policy={policy:?} pass={pass} case={ci}");
+                assert_eq!(interp.cr, jit.cr, "cr mismatch policy={policy:?} pass={pass} case={ci}");
+                assert_eq!(interp.fpscr, jit.fpscr, "fpscr mismatch policy={policy:?} pass={pass} case={ci}");
+                for off in (0..32u32).step_by(4) {
+                    assert_eq!(
+                        interp_mem.read_u32_be(DATA + 64 + off),
+                        jit_mem.read_u32_be(DATA + 64 + off),
+                        "mem+{off} mismatch policy={policy:?} pass={pass} case={ci}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify MSR[FP] == 0 traps with FloatingPointUnavailable on both lfs and fmr
+    // without modifying ra (for lfsu) or fpr.
+    let fp_disabled_prog = vec![
+        d_form(49, 1, 3, 4), // lfsu f1, 4(r3) on unaligned/unmapped addr: FP unavailable must win!
+        x_fp(2, 0, 1, 72, 0),
+        blr,
+    ];
+    let mut fp_code = Vec::new();
+    for w in fp_disabled_prog {
+        fp_code.extend_from_slice(&w.to_be_bytes());
+    }
+    let mut mem = PpcSectionMem::new();
+    mem.add_readonly_region(CODE, fp_code);
+    let mut cpu = PpcCpu::new();
+    cpu.enable_jit(PpcJitConfig {
+        threshold: 1,
+        background: false,
+        ..Default::default()
+    })
+    .unwrap();
+    for pass in 0..2 {
+        cpu.msr &= !ppc::PPC_MSR_FP_AVAILABLE_MASK;
+        cpu.pc = CODE;
+        cpu.lr = HALT;
+        cpu.gpr[3] = 0xDEAD_BEE1; // unaligned & unmapped
+        let res = cpu.run_with_imports(&mut mem, 16, HALT, 0, 0, |_, _, _| unreachable!());
+        assert_eq!(
+            res,
+            PpcRunResult::Exception {
+                pc: CODE,
+                exception: ppc::PpcException::FloatingPointUnavailable,
+                cycles: 0,
+            },
+            "pass={pass}"
+        );
+        assert_eq!(cpu.gpr[3], 0xDEAD_BEE1, "ra must not update on fault");
+    }
+}

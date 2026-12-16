@@ -68,6 +68,36 @@ impl Load {
 }
 
 #[derive(Clone, Copy)]
+enum FpAccess {
+    LoadSingle,
+    LoadDouble,
+    StoreSingle,
+    StoreDouble,
+}
+
+impl FpAccess {
+    fn size(self) -> u32 {
+        match self {
+            FpAccess::LoadSingle | FpAccess::StoreSingle => 4,
+            FpAccess::LoadDouble | FpAccess::StoreDouble => 8,
+        }
+    }
+
+    fn is_write(self) -> bool {
+        matches!(self, FpAccess::StoreSingle | FpAccess::StoreDouble)
+    }
+
+    fn helper(self) -> usize {
+        match self {
+            FpAccess::LoadSingle => helper!(lfs),
+            FpAccess::LoadDouble => helper!(lfd),
+            FpAccess::StoreSingle => helper!(stfs),
+            FpAccess::StoreDouble => helper!(stfd),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Special {
     Cr,
     Lr,
@@ -100,6 +130,8 @@ struct Emitter<'a, 'f> {
     sig1: SigRef,
     gpr: [Option<Value>; 32],
     special: [Option<Value>; 4],
+    /// Whether `MSR[FP]` has already been verified enabled in the current block.
+    fp_available: bool,
     pending_cycles: u32,
     pc_in_sync: bool,
     /// `cpu.pc` as last written by a branch in this block, if any.
@@ -221,6 +253,7 @@ pub(super) fn build_region(
         sig1,
         gpr: [None; 32],
         special: [None; 4],
+        fp_available: false,
         pending_cycles: 0,
         pc_in_sync: true,
         next_pc: None,
@@ -301,6 +334,10 @@ impl Emitter<'_, '_> {
         (offset_of!(PpcCpu, gpr) + 4 * usize::from(register)) as i32
     }
 
+    fn fpr_offset(register: u8) -> i32 {
+        (offset_of!(PpcCpu, fpr) + 8 * usize::from(register)) as i32
+    }
+
     fn get(&mut self, register: u8) -> Value {
         if let Some(value) = self.gpr[usize::from(register)] {
             return value;
@@ -353,6 +390,39 @@ impl Emitter<'_, '_> {
     fn invalidate(&mut self) {
         self.gpr = [None; 32];
         self.special = [None; 4];
+        self.fp_available = false;
+    }
+
+    /// Ensure `MSR[FP]` is set before an inline FP instruction, caching the
+    /// proven availability for the rest of the current basic block.
+    fn ensure_fp_available(&mut self, index: u32, pc: u32) {
+        if self.fp_available {
+            return;
+        }
+        let msr = self.b.ins().load(
+            types::I32,
+            Self::flags(),
+            self.cpu,
+            offset_of!(PpcCpu, msr) as i32,
+        );
+        let fp = self
+            .b
+            .ins()
+            .band_imm(msr, i64::from(crate::PPC_MSR_FP_AVAILABLE_MASK));
+        let ok = self.b.create_block();
+        let fault = self.b.create_block();
+        self.b.set_cold_block(fault);
+        self.b.ins().brif(fp, ok, &[], fault, &[]);
+
+        self.b.switch_to_block(fault);
+        let zero = self.c32(0);
+        let pc_value = self.c32(pc);
+        let result = self.call(helper!(fp_unavailable), false, &[zero, pc_value]);
+        self.check_fault(result, index);
+        self.b.ins().jump(ok, &[]);
+
+        self.b.switch_to_block(ok);
+        self.fp_available = true;
     }
 
     fn flush_time_base(&mut self) {
@@ -761,11 +831,77 @@ impl Emitter<'_, '_> {
         self.may_change_code = true;
     }
 
-    fn fp_access(&mut self, helper: usize, index: u32, pc: u32, fr: u8, ea: Value) {
+    fn fp_access(&mut self, kind: FpAccess, index: u32, pc: u32, fr: u8, ea: Value) {
+        self.ensure_fp_available(index, pc);
+        let done = self.b.create_block();
+        let (address, slow) = self.emit_direct_tlb_fast_address(ea, kind.size(), kind.is_write());
+        // Host pointers into guest buffers need not be aligned.
+        let memory = MemFlags::new().with_notrap();
+        let fpr_off = Self::fpr_offset(fr);
+        match kind {
+            FpAccess::LoadDouble => {
+                let raw = self.b.ins().load(types::I64, memory, address, 0);
+                let value = self.b.ins().bswap(raw);
+                self.b.ins().store(Self::flags(), value, self.cpu, fpr_off);
+                self.b.ins().jump(done, &[]);
+            }
+            FpAccess::LoadSingle => {
+                let raw = self.b.ins().load(types::I32, memory, address, 0);
+                let swapped = self.b.ins().bswap(raw);
+                let single = self.b.ins().bitcast(types::F32, MemFlags::new(), swapped);
+                let widened = self.b.ins().fpromote(types::F64, single);
+                self.b.ins().store(Self::flags(), widened, self.cpu, fpr_off);
+                self.b.ins().jump(done, &[]);
+            }
+            FpAccess::StoreDouble => {
+                let value = self.b.ins().load(types::I64, Self::flags(), self.cpu, fpr_off);
+                let swapped = self.b.ins().bswap(value);
+                self.b.ins().store(memory, swapped, address, 0);
+                self.b.ins().jump(done, &[]);
+            }
+            FpAccess::StoreSingle => {
+                let bits = self.b.ins().load(types::I64, Self::flags(), self.cpu, fpr_off);
+                let exp_raw = self.b.ins().ushr_imm(bits, 52);
+                let exp = self.b.ins().band_imm(exp_raw, 0x7ff);
+                let exp_shifted = self.b.ins().iadd_imm(exp, -897);
+                let exp_ok = self.b.ins().icmp_imm(IntCC::UnsignedLessThan, exp_shifted, 254);
+                let low_mant = self.b.ins().band_imm(bits, 0x1fff_ffff);
+                let low_zero = self.b.ins().icmp_imm(IntCC::Equal, low_mant, 0);
+                let normal_single = self.b.ins().band(exp_ok, low_zero);
+                let mag = self.b.ins().band_imm(bits, 0x7fff_ffff_ffff_ffffu64 as i64);
+                let is_zero = self.b.ins().icmp_imm(IntCC::Equal, mag, 0);
+                let can_repack = self.b.ins().bor(normal_single, is_zero);
+
+                let store_fast = self.b.create_block();
+                self.b.ins().brif(can_repack, store_fast, &[], slow, &[]);
+
+                self.b.switch_to_block(store_fast);
+                let sign_64 = self.b.ins().ushr_imm(bits, 32);
+                let sign = self.b.ins().ireduce(types::I32, sign_64);
+                let sign = self.b.ins().band_imm(sign, 0x8000_0000u32 as i64);
+                let exp_out = self.b.ins().iadd_imm(exp, -896);
+                let exp_out = self.b.ins().ireduce(types::I32, exp_out);
+                let exp_out = self.b.ins().ishl_imm(exp_out, 23);
+                let mant_64 = self.b.ins().ushr_imm(bits, 29);
+                let mant = self.b.ins().ireduce(types::I32, mant_64);
+                let mant = self.b.ins().band_imm(mant, 0x7f_ffff);
+                let normal_bits = self.b.ins().bor(sign, exp_out);
+                let normal_bits = self.b.ins().bor(normal_bits, mant);
+                let raw = self.b.ins().select(is_zero, sign, normal_bits);
+                let swapped = self.b.ins().bswap(raw);
+                self.b.ins().store(memory, swapped, address, 0);
+                self.b.ins().jump(done, &[]);
+            }
+        }
+
+        self.b.switch_to_block(slow);
         let fr_value = self.c32(u32::from(fr));
         let pc_value = self.c32(pc);
-        let result = self.call(helper, true, &[ea, fr_value, pc_value]);
+        let result = self.call(kind.helper(), true, &[ea, fr_value, pc_value]);
         self.check_fault(result, index);
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(done);
         self.may_change_code = true;
     }
 
@@ -776,24 +912,27 @@ impl Emitter<'_, '_> {
         let pc = self.c32(pc);
         let result = self.call(helper!(double_op), false, &[fields, pc]);
         self.check_fault(result, index);
-        self.invalidate();
+        if rc || op == 2 || op == 4 {
+            self.special[Special::Cr.slot()] = None;
+        }
+        self.fp_available = true;
     }
 
-    fn fp_helper(instr: PpcInstr) -> usize {
+    fn fp_access_kind(instr: PpcInstr) -> FpAccess {
         match instr {
             PpcInstr::Lfs { .. }
             | PpcInstr::Lfsx { .. }
             | PpcInstr::Lfsu { .. }
-            | PpcInstr::Lfsux { .. } => helper!(lfs),
+            | PpcInstr::Lfsux { .. } => FpAccess::LoadSingle,
             PpcInstr::Lfd { .. }
             | PpcInstr::Lfdx { .. }
             | PpcInstr::Lfdu { .. }
-            | PpcInstr::Lfdux { .. } => helper!(lfd),
+            | PpcInstr::Lfdux { .. } => FpAccess::LoadDouble,
             PpcInstr::Stfs { .. }
             | PpcInstr::Stfsx { .. }
             | PpcInstr::Stfsu { .. }
-            | PpcInstr::Stfsux { .. } => helper!(stfs),
-            _ => helper!(stfd),
+            | PpcInstr::Stfsux { .. } => FpAccess::StoreSingle,
+            _ => FpAccess::StoreDouble,
         }
     }
 
@@ -850,6 +989,52 @@ impl Emitter<'_, '_> {
             PpcInstr::Fcmpo { bf, fra, frb } => {
                 self.double_op(index, pc, bf, fra, frb, 2, false);
             }
+            PpcInstr::Fcmpu { bf, fra, frb } => {
+                self.double_op(index, pc, bf, fra, frb, 4, false);
+            }
+            PpcInstr::Fmr { frt, frb, rc: false } => {
+                self.ensure_fp_available(index, pc);
+                let bits = self
+                    .b
+                    .ins()
+                    .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
+                self.b
+                    .ins()
+                    .store(Self::flags(), bits, self.cpu, Self::fpr_offset(frt));
+            }
+            PpcInstr::Fneg { frt, frb, rc: false } => {
+                self.ensure_fp_available(index, pc);
+                let bits = self
+                    .b
+                    .ins()
+                    .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
+                let negated = self.b.ins().bxor_imm(bits, (1u64 << 63) as i64);
+                self.b
+                    .ins()
+                    .store(Self::flags(), negated, self.cpu, Self::fpr_offset(frt));
+            }
+            PpcInstr::Fabs { frt, frb, rc: false } => {
+                self.ensure_fp_available(index, pc);
+                let bits = self
+                    .b
+                    .ins()
+                    .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
+                let cleared = self.b.ins().band_imm(bits, (!(1u64 << 63)) as i64);
+                self.b
+                    .ins()
+                    .store(Self::flags(), cleared, self.cpu, Self::fpr_offset(frt));
+            }
+            PpcInstr::Fnabs { frt, frb, rc: false } => {
+                self.ensure_fp_available(index, pc);
+                let bits = self
+                    .b
+                    .ins()
+                    .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frb));
+                let set = self.b.ins().bor_imm(bits, (1u64 << 63) as i64);
+                self.b
+                    .ins()
+                    .store(Self::flags(), set, self.cpu, Self::fpr_offset(frt));
+            }
             PpcInstr::Fadds { frt, fra, frb, rc }
             | PpcInstr::Fsubs { frt, fra, frb, rc }
             | PpcInstr::Fdivs { frt, fra, frb, rc }
@@ -870,7 +1055,10 @@ impl Emitter<'_, '_> {
                 let pc_value = self.c32(pc);
                 let result = self.call(helper!(single_binary), false, &[fields, pc_value]);
                 self.check_fault(result, index);
-                self.invalidate();
+                if rc {
+                    self.special[Special::Cr.slot()] = None;
+                }
+                self.fp_available = true;
             }
             PpcInstr::Fmadds {
                 frt,
@@ -910,7 +1098,10 @@ impl Emitter<'_, '_> {
                 let pc_value = self.c32(pc);
                 let result = self.call(helper!(single_mul_add), false, &[fields, pc_value]);
                 self.check_fault(result, index);
-                self.invalidate();
+                if rc {
+                    self.special[Special::Cr.slot()] = None;
+                }
+                self.fp_available = true;
             }
             PpcInstr::Addi { rt, ra, si } => {
                 let value = if ra == 0 {
@@ -1491,20 +1682,20 @@ impl Emitter<'_, '_> {
                 self.store(function, index, pc, ea, value);
                 self.set(ra, ea);
             }
-            // Floating point: the helper moves the FPR itself.
+            // Floating point: direct-TLB fast path with helper fallback.
             PpcInstr::Lfs { frt: fr, ra, d }
             | PpcInstr::Lfd { frt: fr, ra, d }
             | PpcInstr::Stfs { frs: fr, ra, d }
             | PpcInstr::Stfd { frs: fr, ra, d } => {
                 let ea = self.d_ea(ra, d);
-                self.fp_access(Self::fp_helper(instr), index, pc, fr, ea);
+                self.fp_access(Self::fp_access_kind(instr), index, pc, fr, ea);
             }
             PpcInstr::Lfsx { frt: fr, ra, rb }
             | PpcInstr::Lfdx { frt: fr, ra, rb }
             | PpcInstr::Stfsx { frs: fr, ra, rb }
             | PpcInstr::Stfdx { frs: fr, ra, rb } => {
                 let ea = self.x_ea(ra, rb);
-                self.fp_access(Self::fp_helper(instr), index, pc, fr, ea);
+                self.fp_access(Self::fp_access_kind(instr), index, pc, fr, ea);
             }
             PpcInstr::Lfsu { frt: fr, ra, d }
             | PpcInstr::Lfdu { frt: fr, ra, d }
@@ -1513,7 +1704,7 @@ impl Emitter<'_, '_> {
                 if ra != 0 =>
             {
                 let ea = self.d_ea(ra, d);
-                self.fp_access(Self::fp_helper(instr), index, pc, fr, ea);
+                self.fp_access(Self::fp_access_kind(instr), index, pc, fr, ea);
                 self.set(ra, ea);
             }
             PpcInstr::Lfsux { frt: fr, ra, rb }
@@ -1523,7 +1714,7 @@ impl Emitter<'_, '_> {
                 if ra != 0 =>
             {
                 let ea = self.x_ea(ra, rb);
-                self.fp_access(Self::fp_helper(instr), index, pc, fr, ea);
+                self.fp_access(Self::fp_access_kind(instr), index, pc, fr, ea);
                 self.set(ra, ea);
             }
             _ => return false,
