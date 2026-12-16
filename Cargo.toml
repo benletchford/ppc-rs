@@ -24,6 +24,9 @@ exclude = [
 
 [features]
 trace-wasm = ["dep:wasm-encoder"]
+# Opt-in WebAssembly region JIT backend (safe Rust; shares region discovery
+# with the native Cranelift JIT).
+jit-wasm = ["dep:wasm-encoder"]
 # Cranelift baseline JIT. Contains `unsafe` code; the rest of the
 # crate remains safe.
 jit = [

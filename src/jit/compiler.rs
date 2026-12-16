@@ -49,9 +49,7 @@ pub(crate) fn poll_ticket(ticket: &JitTicket) -> Option<Option<usize>> {
     }
 }
 
-/// A block of a region to compile: start, words, and the indices of the
-/// region blocks it may continue into.
-pub(crate) type RegionSpec = Vec<(u32, Vec<u32>, Vec<usize>)>;
+pub(crate) use crate::jit_region::RegionSpec;
 
 enum Work {
     Block(u32, Vec<u32>),

@@ -14,9 +14,7 @@ pub(crate) mod runtime;
 #[cfg(not(target_family = "wasm"))]
 mod session;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use compiler::{
-    JIT_DECLINED, JitRequest, JitShared, JitTicket, RegionSpec, poll_ticket,
-};
+pub(crate) use compiler::{JIT_DECLINED, JitRequest, JitShared, JitTicket, poll_ticket};
 mod config;
 pub use config::{PpcJitConfig, PpcJitStats};
 #[cfg(not(target_family = "wasm"))]
