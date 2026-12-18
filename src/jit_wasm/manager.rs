@@ -110,13 +110,21 @@ pub struct WasmDispatch {
     pub entry_len: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ProfileState {
+    #[default]
+    Counting,
+    Covered,
+    Declined,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ProfileSlot {
     pc: u32,
     edge_pc: [u32; 2],
     edge_cnt: [u16; 2],
     len: u8,
-    covered: bool,
+    state: ProfileState,
 }
 
 #[derive(Debug, Clone)]
@@ -290,6 +298,12 @@ impl WasmJitManager {
         if !self.installed_filter.is_empty() {
             self.installed_filter.fill(FILTER_EMPTY);
         }
+        for slot in &mut self.profile {
+            if slot.state != ProfileState::Counting {
+                slot.state = ProfileState::Counting;
+                slot.edge_cnt = [0; 2];
+            }
+        }
         self.last_observed = None;
     }
 
@@ -321,6 +335,15 @@ impl WasmJitManager {
         });
         if removed_any {
             self.rebuild_installed_filter();
+        }
+        for slot in &mut self.profile {
+            if slot.state != ProfileState::Counting {
+                let slot_hi = slot.pc.saturating_add(u32::from(slot.len) * 4);
+                if start < slot_hi && end > slot.pc {
+                    slot.state = ProfileState::Counting;
+                    slot.edge_cnt = [0; 2];
+                }
+            }
         }
         self.last_observed = None;
     }
@@ -355,7 +378,7 @@ impl WasmJitManager {
                     edge_pc: [0; 2],
                     edge_cnt: [0; 2],
                     len: len as u8,
-                    covered: false,
+                    state: ProfileState::Counting,
                 };
             }
         }
@@ -416,7 +439,7 @@ impl WasmJitManager {
             if let Some(slot) = self.profile.get_mut(Self::profile_index(entry_pc))
                 && slot.pc == entry_pc
             {
-                slot.covered = false;
+                slot.state = ProfileState::Counting;
                 slot.edge_cnt = [0; 2];
             }
             return WasmInstallOutcome::DiscardedStale;
@@ -520,7 +543,7 @@ impl WasmJitManager {
             if let Some(slot) = self.profile.get_mut(Self::profile_index(pc))
                 && slot.pc == pc
             {
-                slot.covered = false;
+                slot.state = ProfileState::Counting;
                 slot.edge_cnt = [0; 2];
             }
             return None;
@@ -697,12 +720,25 @@ impl WasmJitManager {
                 edge_pc: [to_pc, 0],
                 edge_cnt: [1, 0],
                 len: from_len,
-                covered: false,
+                state: ProfileState::Counting,
             };
             if hot_threshold > 1 {
                 return;
             }
         } else {
+            if slot.state == ProfileState::Declined {
+                // Fast zero-write skip for stable declined (e.g. acyclic) heads;
+                // re-arm only if a previously unseen outgoing edge appears or
+                // the block length changed.
+                if slot.len == from_len
+                    && ((slot.edge_cnt[0] != 0 && slot.edge_pc[0] == to_pc)
+                        || (slot.edge_cnt[1] != 0 && slot.edge_pc[1] == to_pc))
+                {
+                    return;
+                }
+                slot.state = ProfileState::Counting;
+                slot.edge_cnt = [0; 2];
+            }
             slot.len = from_len;
             let idx = if slot.edge_cnt[0] != 0 && slot.edge_pc[0] == to_pc {
                 0
@@ -718,7 +754,7 @@ impl WasmJitManager {
             let count = u32::from(slot.edge_cnt[idx]);
             let trigger = if hot_threshold == u32::MAX {
                 0
-            } else if slot.covered {
+            } else if slot.state == ProfileState::Covered {
                 hot_threshold.saturating_mul(COVERED_HOT_FACTOR).max(1)
             } else {
                 hot_threshold.max(1)
@@ -813,8 +849,11 @@ impl WasmJitManager {
 
         let Some(built) = built else {
             let root = &mut self.profile[root_index];
-            root.covered = true;
-            root.edge_cnt = [0; 2];
+            root.state = ProfileState::Declined;
+            root.edge_cnt = [
+                u16::from(root.edge_cnt[0] != 0),
+                u16::from(root.edge_cnt[1] != 0),
+            ];
             return;
         };
 
@@ -824,8 +863,11 @@ impl WasmJitManager {
         // stay in the interpreter's cached basic-block loop.
         if !region_has_cycle(&built.spec) {
             let root = &mut self.profile[root_index];
-            root.covered = true;
-            root.edge_cnt = [0; 2];
+            root.state = ProfileState::Declined;
+            root.edge_cnt = [
+                u16::from(root.edge_cnt[0] != 0),
+                u16::from(root.edge_cnt[1] != 0),
+            ];
             return;
         }
 
@@ -835,18 +877,24 @@ impl WasmJitManager {
             return;
         }
 
-        for &block_pc in &built.keys {
-            let slot = &mut self.profile[Self::profile_index(block_pc)];
-            if slot.pc == block_pc {
-                slot.covered = true;
-                slot.edge_cnt = [0; 2];
-            }
-        }
-
         let Some(wasm_bytes) = compile_region(&built.spec, emulate_data) else {
+            let root = &mut self.profile[root_index];
+            root.state = ProfileState::Declined;
+            root.edge_cnt = [
+                u16::from(root.edge_cnt[0] != 0),
+                u16::from(root.edge_cnt[1] != 0),
+            ];
             self.stats.regions_declined += 1;
             return;
         };
+
+        for &block_pc in &built.keys {
+            let slot = &mut self.profile[Self::profile_index(block_pc)];
+            if slot.pc == block_pc {
+                slot.state = ProfileState::Covered;
+                slot.edge_cnt = [0; 2];
+            }
+        }
 
         let entry_len = built.spec[0].1.len() as u32;
         let id = self.next_job_id;

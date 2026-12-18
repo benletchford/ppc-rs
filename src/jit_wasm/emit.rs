@@ -16,8 +16,12 @@ use super::abi::{
     WASM_DIRECT_ENTRIES, WASM_DIRECT_PAGE_SHIFT, WASM_FAULT_BIT, WASM_STOPPED, WasmCpuState,
     WasmDirectTlb, WasmExecCtx,
 };
+use super::fp_emit::{
+    FpHelperIndices, FpHelpersNeeded, G_FP_OK, G_FPSCR, build_fp_globals,
+    emit_fp_helper_functions, plan_fp_helpers,
+};
 use crate::jit_region::RegionSpec;
-use crate::{PpcCpu, PpcInstr, decode};
+use crate::{PPC_MSR_FP_AVAILABLE_MASK, PpcCpu, PpcInstr, decode};
 
 // PowerPC branch-option bits (BO).
 const BO_IGNORE_CTR: u8 = 0x04;
@@ -148,6 +152,12 @@ struct RegUsage {
     write_gpr: u32,
     read_sp: u8,
     write_sp: u8,
+    read_fpr: u32,
+    write_fpr: u32,
+    uses_fp: bool,
+    read_fpscr: bool,
+    write_fpscr: bool,
+    fp_helpers: FpHelpersNeeded,
 }
 
 impl RegUsage {
@@ -163,6 +173,31 @@ impl RegUsage {
         if r != 0 {
             self.r_gpr(r);
         }
+    }
+
+    fn r_fpr(&mut self, fr: u8) {
+        self.read_fpr |= 1u32 << fr;
+        self.uses_fp = true;
+    }
+
+    fn w_fpr(&mut self, fr: u8) {
+        self.write_fpr |= 1u32 << fr;
+        self.uses_fp = true;
+    }
+
+    fn record_cr1(&mut self, rc: bool) {
+        if rc {
+            self.read_fpscr = true;
+            self.r_sp(Special::Cr);
+            self.w_sp(Special::Cr);
+        }
+    }
+
+    fn touch_fpscr(&mut self, rc: bool) {
+        self.uses_fp = true;
+        self.read_fpscr = true;
+        self.write_fpscr = true;
+        self.record_cr1(rc);
     }
 
     fn r_sp(&mut self, s: Special) {
@@ -521,6 +556,150 @@ impl RegUsage {
                 self.r_gpr(rs);
                 self.w_gpr(ra);
             }
+            PpcInstr::Lmw { rt, ra, .. } if ra < rt => {
+                self.r_gpr_nz(ra);
+                for r in rt..=31 {
+                    self.w_gpr(r);
+                }
+            }
+            PpcInstr::Stmw { rs, ra, .. } => {
+                self.r_gpr_nz(ra);
+                for r in rs..=31 {
+                    self.r_gpr(r);
+                }
+            }
+            PpcInstr::Lfs { frt, ra, .. } | PpcInstr::Lfd { frt, ra, .. } => {
+                self.r_gpr_nz(ra);
+                self.w_fpr(frt);
+            }
+            PpcInstr::Lfsx { frt, ra, rb } | PpcInstr::Lfdx { frt, ra, rb } => {
+                self.r_gpr_nz(ra);
+                self.r_gpr(rb);
+                self.w_fpr(frt);
+            }
+            PpcInstr::Lfsu { frt, ra, .. } | PpcInstr::Lfdu { frt, ra, .. } if ra != 0 => {
+                self.r_gpr(ra);
+                self.w_gpr(ra);
+                self.w_fpr(frt);
+            }
+            PpcInstr::Lfsux { frt, ra, rb } | PpcInstr::Lfdux { frt, ra, rb } if ra != 0 => {
+                self.r_gpr(ra);
+                self.r_gpr(rb);
+                self.w_gpr(ra);
+                self.w_fpr(frt);
+            }
+            PpcInstr::Stfs { frs, ra, .. } | PpcInstr::Stfd { frs, ra, .. } => {
+                self.r_gpr_nz(ra);
+                self.r_fpr(frs);
+            }
+            PpcInstr::Stfsx { frs, ra, rb } | PpcInstr::Stfdx { frs, ra, rb } => {
+                self.r_gpr_nz(ra);
+                self.r_gpr(rb);
+                self.r_fpr(frs);
+            }
+            PpcInstr::Stfsu { frs, ra, .. } | PpcInstr::Stfdu { frs, ra, .. } if ra != 0 => {
+                self.r_gpr(ra);
+                self.w_gpr(ra);
+                self.r_fpr(frs);
+            }
+            PpcInstr::Stfsux { frs, ra, rb } | PpcInstr::Stfdux { frs, ra, rb } if ra != 0 => {
+                self.r_gpr(ra);
+                self.r_gpr(rb);
+                self.w_gpr(ra);
+                self.r_fpr(frs);
+            }
+            PpcInstr::Fmr { frt, frb, rc }
+            | PpcInstr::Fneg { frt, frb, rc }
+            | PpcInstr::Fabs { frt, frb, rc }
+            | PpcInstr::Fnabs { frt, frb, rc } => {
+                self.r_fpr(frb);
+                self.w_fpr(frt);
+                self.record_cr1(rc);
+            }
+            PpcInstr::Fcmpu { fra, frb, .. } | PpcInstr::Fcmpo { fra, frb, .. } => {
+                self.r_fpr(fra);
+                self.r_fpr(frb);
+                self.touch_fpscr(false);
+                self.r_sp(Special::Cr);
+                self.w_sp(Special::Cr);
+            }
+            PpcInstr::Fadds { frt, fra, frb, rc }
+            | PpcInstr::Fsubs { frt, fra, frb, rc }
+            | PpcInstr::Fdivs { frt, fra, frb, rc }
+            | PpcInstr::Fmuls {
+                frt,
+                fra,
+                frc: frb,
+                rc,
+            } => {
+                self.r_fpr(fra);
+                self.r_fpr(frb);
+                self.w_fpr(frt);
+                self.touch_fpscr(rc);
+                self.fp_helpers.single_binary = true;
+            }
+            PpcInstr::Fmadds {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fmsubs {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fnmadds {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fnmsubs {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            } => {
+                self.r_fpr(fra);
+                self.r_fpr(frc);
+                self.r_fpr(frb);
+                self.w_fpr(frt);
+                self.touch_fpscr(rc);
+                self.fp_helpers.single_mul_add = true;
+            }
+            PpcInstr::Frsp { frt, frb, rc } => {
+                self.r_fpr(frb);
+                self.w_fpr(frt);
+                self.touch_fpscr(rc);
+                self.fp_helpers.frsp = true;
+            }
+            PpcInstr::Fadd { frt, fra, frb, rc }
+            | PpcInstr::Fsub { frt, fra, frb, rc }
+            | PpcInstr::Fdiv { frt, fra, frb, rc }
+            | PpcInstr::Fmul {
+                frt,
+                fra,
+                frc: frb,
+                rc,
+            } => {
+                self.r_fpr(fra);
+                self.r_fpr(frb);
+                self.w_fpr(frt);
+                self.touch_fpscr(rc);
+                self.fp_helpers.double_binary = true;
+            }
+            PpcInstr::Fctiw { frt, frb, rc } | PpcInstr::Fctiwz { frt, frb, rc } => {
+                self.r_fpr(frb);
+                self.w_fpr(frt);
+                self.touch_fpscr(rc);
+                self.fp_helpers.fctiw = true;
+            }
             _ => {}
         }
     }
@@ -538,9 +717,16 @@ fn memarg(offset: u64, align: u32) -> MemArg {
 struct RegMap {
     gpr_local: [Option<u32>; 32],
     sp_local: [Option<u32>; 4],
+    fpr_local: [Option<u32>; 32],
+    fpscr_local: Option<u32>,
+    msr_fp_local: Option<u32>,
+    ftmp0_local: Option<u32>,
     write_gpr: u32,
     write_sp: u8,
+    write_fpr: u32,
+    write_fpscr: bool,
     total_i32_reg_locals: u32,
+    total_i64_reg_locals: u32,
 }
 
 impl RegMap {
@@ -562,12 +748,53 @@ impl RegMap {
                 next += 1;
             }
         }
+        let fpscr_local = if usage.read_fpscr || usage.write_fpscr {
+            let local = next;
+            next += 1;
+            Some(local)
+        } else {
+            None
+        };
+        let msr_fp_local = if usage.uses_fp {
+            let local = next;
+            next += 1;
+            Some(local)
+        } else {
+            None
+        };
+        let total_i32_reg_locals = next - FIRST_REG_LOCAL;
+
+        let i64_start = next;
+        let mut fpr_local = [None; 32];
+        let used_fpr = usage.read_fpr | usage.write_fpr;
+        for (reg, slot) in fpr_local.iter_mut().enumerate() {
+            if (used_fpr & (1u32 << reg)) != 0 {
+                *slot = Some(next);
+                next += 1;
+            }
+        }
+        let ftmp0_local = if usage.uses_fp {
+            let local = next;
+            next += 1;
+            Some(local)
+        } else {
+            None
+        };
+        let total_i64_reg_locals = next - i64_start;
+
         Self {
             gpr_local,
             sp_local,
+            fpr_local,
+            fpscr_local,
+            msr_fp_local,
+            ftmp0_local,
             write_gpr: usage.write_gpr,
             write_sp: usage.write_sp,
-            total_i32_reg_locals: next - FIRST_REG_LOCAL,
+            write_fpr: usage.write_fpr,
+            write_fpscr: usage.write_fpscr,
+            total_i32_reg_locals,
+            total_i64_reg_locals,
         }
     }
 }
@@ -575,10 +802,13 @@ impl RegMap {
 struct Emitter<'a> {
     f: InstructionSink<'a>,
     regs: &'a RegMap,
+    fp_helpers: FpHelperIndices,
     emulate_data: bool,
     pending_cycles: u32,
     pc_written: bool,
     may_change_code: bool,
+    /// Whether `MSR[FP]` has already been verified non-zero in the current basic block.
+    fp_available: bool,
     /// Branch depth to `$exit_flush` at the current block's top level.
     exit_depth: u32,
     /// Branch depth to `$dispatch` loop at the current block's top level (`None` if no loop).
@@ -605,6 +835,28 @@ impl<'a> Emitter<'a> {
                     .local_set(local);
             }
         }
+        if let Some(local) = self.regs.fpscr_local {
+            self.f
+                .local_get(L_STATE)
+                .i32_load(memarg(WasmCpuState::OFF_FPSCR, 2))
+                .local_set(local);
+        }
+        if let Some(local) = self.regs.msr_fp_local {
+            self.f
+                .local_get(L_STATE)
+                .i32_load(memarg(WasmCpuState::OFF_MSR, 2))
+                .i32_const(PPC_MSR_FP_AVAILABLE_MASK as i32)
+                .i32_and()
+                .local_set(local);
+        }
+        for (reg, slot) in self.regs.fpr_local.iter().enumerate() {
+            if let Some(local) = *slot {
+                self.f
+                    .local_get(L_STATE)
+                    .i64_load(memarg(WasmCpuState::OFF_FPR + (reg as u64) * 8, 3))
+                    .local_set(local);
+            }
+        }
     }
 
     fn store_written_regs(&mut self) {
@@ -625,6 +877,62 @@ impl<'a> Emitter<'a> {
                     .local_get(local)
                     .i32_store(memarg(sp.offset(), 2));
             }
+        }
+        if self.regs.write_fpscr {
+            let local = self.regs.fpscr_local.expect("written FPSCR must have a local");
+            self.f
+                .local_get(L_STATE)
+                .local_get(local)
+                .i32_store(memarg(WasmCpuState::OFF_FPSCR, 2));
+        }
+        for (reg, slot) in self.regs.fpr_local.iter().enumerate() {
+            if (self.regs.write_fpr & (1u32 << reg)) != 0 {
+                let local = slot.expect("written FPR must have a local");
+                self.f
+                    .local_get(L_STATE)
+                    .local_get(local)
+                    .i64_store(memarg(WasmCpuState::OFF_FPR + (reg as u64) * 8, 3));
+            }
+        }
+    }
+
+    fn get_fpr(&mut self, reg: u8) {
+        let local = self.regs.fpr_local[usize::from(reg)].expect("read FPR missing local");
+        self.f.local_get(local);
+    }
+
+    fn set_fpr(&mut self, reg: u8) {
+        debug_assert!((self.regs.write_fpr & (1u32 << reg)) != 0);
+        let local = self.regs.fpr_local[usize::from(reg)].expect("write FPR missing local");
+        self.f.local_set(local);
+    }
+
+    fn get_fpscr(&mut self) {
+        let local = self.regs.fpscr_local.expect("FPSCR missing local");
+        self.f.local_get(local);
+    }
+
+    fn set_fpscr(&mut self) {
+        debug_assert!(self.regs.write_fpscr);
+        let local = self.regs.fpscr_local.expect("FPSCR missing local");
+        self.f.local_set(local);
+    }
+
+    fn get_msr_fp(&mut self) {
+        let local = self.regs.msr_fp_local.expect("MSR_FP missing local");
+        self.f.local_get(local);
+    }
+
+    fn ftmp0(&self) -> u32 {
+        self.regs.ftmp0_local.expect("ftmp0 missing local")
+    }
+
+    /// Update CR1 (bits 4..=7) from FPSCR bits 0..=3 when `rc == true`.
+    fn record_cr1_from_fpscr(&mut self, rc: bool) {
+        if rc {
+            self.get_fpscr();
+            self.f.i32_const(28).i32_shr_u();
+            self.set_cr_field_from_stack(1);
         }
     }
 
@@ -753,6 +1061,59 @@ impl<'a> Emitter<'a> {
             .local_set(L_NEXT_PC);
         self.pc_written = true;
         self.may_change_code = true;
+        self.fp_available = false;
+    }
+
+    /// Emit a conditional cold `env.step(ctx, word, pc)` fallback for a
+    /// non-branching inline instruction (such as an FP op, `lmw`, or `stmw`).
+    ///
+    /// Preserves the `L_TIME_BASE + self.pending_cycles` invariant across the
+    /// fast/cold merge so the caller can still apply `self.pending_cycles += 1`
+    /// unconditionally after the instruction.
+    fn emit_cold_step_fallback(&mut self, index: u32, pc: u32, word: u32) {
+        let pending = self.pending_cycles;
+        self.store_written_regs();
+        self.f.local_get(L_STATE).local_get(L_TIME_BASE);
+        if pending > 0 {
+            self.f.i64_const(i64::from(pending)).i64_add();
+        }
+        self.f
+            .i64_store(memarg(WasmCpuState::OFF_TIME_BASE, 3))
+            .local_get(L_STATE)
+            .i32_const(pc as i32)
+            .i32_store(memarg(WasmCpuState::OFF_PC, 2))
+            .local_get(L_CTX)
+            .i32_const(word as i32)
+            .i32_const(pc as i32)
+            .call(FN_STEP)
+            .local_set(L_TMP64);
+
+        // On fault, `WasmCpuState` already holds the exact pre-instruction state.
+        self.f
+            .local_get(L_TMP64)
+            .i64_const(i64::from(WASM_FAULT_BIT))
+            .i64_shr_u()
+            .i64_const(0)
+            .i64_ne()
+            .if_(BlockType::Empty)
+            .local_get(L_DONE)
+            .i32_const(index as i32)
+            .i32_add()
+            .i32_const(WASM_STOPPED as i32)
+            .i32_or()
+            .return_()
+            .end();
+
+        // Reload updated state and adjust `L_TIME_BASE` by `-(pending + 1)` so
+        // `L_TIME_BASE + (pending + 1)` matches `state.time_base` after merge.
+        self.load_cached_regs();
+        self.f
+            .local_get(L_STATE)
+            .i64_load(memarg(WasmCpuState::OFF_TIME_BASE, 3))
+            .i64_const(i64::from(pending + 1))
+            .i64_sub()
+            .local_set(L_TIME_BASE);
+        self.may_change_code = true;
     }
 
     // ---- Flags & Condition Register ----------------------------------------
@@ -860,21 +1221,19 @@ impl<'a> Emitter<'a> {
 
     /// Emit 32-bit byte swap of top-of-stack `i32` (uses `L_TMP2`).
     fn emit_bswap32(&mut self) {
-        // t = ((x & 0x00ff_00ff) << 8) | ((x >> 8) & 0x00ff_00ff); rotl(t, 16)
+        // ((x.rotl(8)) & 0x00ff_00ff) | ((x.rotr(8)) & 0xff00_ff00)
         self.f
             .local_tee(L_TMP2)
+            .i32_const(8)
+            .i32_rotl()
             .i32_const(0x00ff_00ff)
             .i32_and()
-            .i32_const(8)
-            .i32_shl()
             .local_get(L_TMP2)
             .i32_const(8)
-            .i32_shr_u()
-            .i32_const(0x00ff_00ff)
+            .i32_rotr()
+            .i32_const(0xff00_ff00u32 as i32)
             .i32_and()
-            .i32_or()
-            .i32_const(16)
-            .i32_rotl();
+            .i32_or();
     }
 
     /// Emit 16-bit byte swap of low 16 bits of top-of-stack `i32` (uses `L_TMP2`).
@@ -1045,6 +1404,635 @@ impl<'a> Emitter<'a> {
         self.check_mem_helper_fault(index, pc);
         self.extra_depth -= 1;
         self.f.end();
+        self.may_change_code = true;
+    }
+
+    /// Push `1` iff EA in `L_TMP0` hits `WasmDirectTlb` for a multi-word span
+    /// of `total_bytes` with required element alignment `elem_align` (4) under
+    /// `Trap` policy, fitting inside a single 4 KiB page. Leaves `slot << 2` in
+    /// `L_TMP1` when returning `1`. Preserves `L_TMP0`.
+    fn emit_direct_tlb_span_hit_check(
+        &mut self,
+        total_bytes: u32,
+        elem_align: u32,
+        is_write: bool,
+    ) {
+        let tags_off = if is_write {
+            WasmDirectTlb::OFF_WRITE_TAGS
+        } else {
+            WasmDirectTlb::OFF_TAGS
+        };
+        let page_bytes = 1u32 << WASM_DIRECT_PAGE_SHIFT;
+        let page_mask = page_bytes - 1;
+        let slot_mask = (WASM_DIRECT_ENTRIES - 1) as u32;
+
+        // Check `L_TLB_PTR != 0`, single-page fit, and optional alignment.
+        self.f
+            .local_get(L_TLB_PTR)
+            .i32_const(0)
+            .i32_ne()
+            .local_get(L_TMP0)
+            .i32_const(page_mask as i32)
+            .i32_and()
+            .i32_const((page_bytes - total_bytes) as i32)
+            .i32_le_u()
+            .i32_and();
+        if !self.emulate_data && elem_align > 1 {
+            self.f
+                .local_get(L_TMP0)
+                .i32_const((elem_align - 1) as i32)
+                .i32_and()
+                .i32_eqz()
+                .i32_and();
+        }
+        self.f.if_(BlockType::Result(ValType::I32));
+        self.f
+            .local_get(L_TMP0)
+            .i32_const(WASM_DIRECT_PAGE_SHIFT as i32)
+            .i32_shr_u()
+            .local_tee(L_TMP2)
+            .i32_const(slot_mask as i32)
+            .i32_and()
+            .i32_const(2)
+            .i32_shl()
+            .local_tee(L_TMP1)
+            .local_get(L_TLB_PTR)
+            .i32_add()
+            .i32_load(memarg(tags_off, 2))
+            .local_get(L_TMP2)
+            .i32_const(1)
+            .i32_add()
+            .i32_eq()
+            .else_()
+            .i32_const(0)
+            .end();
+    }
+
+    /// Emit `lmw rt, d(ra)` (with `ra < rt`): single-page direct-TLB fast path,
+    /// clean pre-mutation cold fallback otherwise. EA is in `L_TMP0`.
+    fn emit_lmw(&mut self, index: u32, pc: u32, word: u32, rt: u8) {
+        let count = u32::from(32 - rt);
+        let total_bytes = count * 4;
+        let page_mask = (1u32 << WASM_DIRECT_PAGE_SHIFT) - 1;
+        self.emit_direct_tlb_span_hit_check(total_bytes, 4, false);
+        self.f.if_(BlockType::Empty);
+        self.extra_depth += 1;
+        self.f
+            .local_get(L_TLB_PTR)
+            .local_get(L_TMP1)
+            .i32_add()
+            .i32_load(memarg(WasmDirectTlb::OFF_BASES, 2))
+            .local_get(L_TMP0)
+            .i32_const(page_mask as i32)
+            .i32_and()
+            .i32_add()
+            .local_set(L_TMP3);
+        for i in 0..count {
+            self.f
+                .local_get(L_TMP3)
+                .i32_load(memarg(u64::from(i * 4), 0));
+            self.emit_bswap32();
+            self.set_gpr(rt + i as u8);
+        }
+        self.f.else_();
+        self.emit_cold_step_fallback(index, pc, word);
+        self.extra_depth -= 1;
+        self.f.end();
+        self.may_change_code = true;
+    }
+
+    /// Emit `stmw rs, d(ra)`: single-page direct-TLB fast path, clean
+    /// pre-mutation cold fallback otherwise. EA is in `L_TMP0`.
+    fn emit_stmw(&mut self, index: u32, pc: u32, word: u32, rs: u8) {
+        let count = u32::from(32 - rs);
+        let total_bytes = count * 4;
+        let page_mask = (1u32 << WASM_DIRECT_PAGE_SHIFT) - 1;
+        self.emit_direct_tlb_span_hit_check(total_bytes, 4, true);
+        self.f.if_(BlockType::Empty);
+        self.extra_depth += 1;
+        self.f
+            .local_get(L_TLB_PTR)
+            .local_get(L_TMP1)
+            .i32_add()
+            .i32_load(memarg(WasmDirectTlb::OFF_WRITE_BASES, 2))
+            .local_get(L_TMP0)
+            .i32_const(page_mask as i32)
+            .i32_and()
+            .i32_add()
+            .local_set(L_TMP3);
+        for i in 0..count {
+            self.f.local_get(L_TMP3);
+            self.get_gpr(rs + i as u8);
+            self.emit_bswap32();
+            self.f.i32_store(memarg(u64::from(i * 4), 0));
+        }
+        self.f.else_();
+        self.emit_cold_step_fallback(index, pc, word);
+        self.extra_depth -= 1;
+        self.f.end();
+        self.may_change_code = true;
+    }
+
+    // ---- Native Floating-Point Lowering ------------------------------------
+
+    /// Emit `lfs*` (`double == false`) or `lfd*` (`double == true`).
+    /// EA is in `L_TMP0`. `update_ra` updates `gpr[ra]` on the inline path only.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fp_load(
+        &mut self,
+        double: bool,
+        index: u32,
+        pc: u32,
+        word: u32,
+        frt: u8,
+        update_ra: Option<u8>,
+    ) {
+        let page_mask = (1u32 << WASM_DIRECT_PAGE_SHIFT) - 1;
+        let check_msr = !self.fp_available;
+        if check_msr {
+            self.get_msr_fp();
+            self.f.if_(BlockType::Empty);
+            self.extra_depth += 1;
+        }
+        if !double {
+            // Single-precision load (`lfs`/`lfsu`/`lfsx`/`lfsux`).
+            self.emit_direct_tlb_hit_check(4, false);
+            self.f.if_(BlockType::Result(ValType::I32));
+            self.extra_depth += 1;
+            self.f
+                .local_get(L_TLB_PTR)
+                .local_get(L_TMP1)
+                .i32_add()
+                .i32_load(memarg(WasmDirectTlb::OFF_BASES, 2))
+                .local_get(L_TMP0)
+                .i32_const(page_mask as i32)
+                .i32_and()
+                .i32_add()
+                .i32_load(memarg(0, 0));
+            self.emit_bswap32();
+            self.f.else_();
+            self.f
+                .local_get(L_CTX)
+                .local_get(L_TMP0)
+                .i32_const(pc as i32)
+                .call(FN_LWZ)
+                .local_set(L_TMP64);
+            self.check_mem_helper_fault(index, pc);
+            self.f.local_get(L_TMP64).i32_wrap_i64();
+            self.extra_depth -= 1;
+            self.f.end();
+            // Promote IEEE-754 single bits in `L_TMP2` to double bits:
+            // use `f64.promote_f32` for non-NaN and exact quiet-NaN bit widening
+            // for NaN so NaN sign & payload match Rust `f32 as f64`.
+            self.f
+                .local_tee(L_TMP2)
+                .i32_const(0x7fff_ffff)
+                .i32_and()
+                .i32_const(0x7f80_0000)
+                .i32_le_u()
+                .if_(BlockType::Result(ValType::I64))
+                .local_get(L_TMP2)
+                .f32_reinterpret_i32()
+                .f64_promote_f32()
+                .i64_reinterpret_f64()
+                .else_()
+                .local_get(L_TMP2)
+                .i32_const(0x8000_0000u32 as i32)
+                .i32_and()
+                .i64_extend_i32_u()
+                .i64_const(32)
+                .i64_shl()
+                .i64_const(0x7ff8_0000_0000_0000u64 as i64)
+                .i64_or()
+                .local_get(L_TMP2)
+                .i32_const(0x007f_ffff)
+                .i32_and()
+                .i64_extend_i32_u()
+                .i64_const(29)
+                .i64_shl()
+                .i64_or()
+                .end();
+            self.set_fpr(frt);
+            if let Some(ra) = update_ra {
+                self.f.local_get(L_TMP0);
+                self.set_gpr(ra);
+            }
+        } else {
+            // Double-precision load (`lfd`/`lfdu`/`lfdx`/`lfdux`).
+            let ftmp0 = self.ftmp0();
+            self.emit_direct_tlb_hit_check(8, false);
+            self.f.if_(BlockType::Empty);
+            self.extra_depth += 1;
+            self.f
+                .local_get(L_TLB_PTR)
+                .local_get(L_TMP1)
+                .i32_add()
+                .i32_load(memarg(WasmDirectTlb::OFF_BASES, 2))
+                .local_get(L_TMP0)
+                .i32_const(page_mask as i32)
+                .i32_and()
+                .i32_add()
+                .local_tee(L_TMP3)
+                .i32_load(memarg(0, 0));
+            self.emit_bswap32();
+            self.f
+                .i64_extend_i32_u()
+                .i64_const(32)
+                .i64_shl()
+                .local_get(L_TMP3)
+                .i32_load(memarg(4, 0));
+            self.emit_bswap32();
+            self.f.i64_extend_i32_u().i64_or();
+            self.set_fpr(frt);
+            if let Some(ra) = update_ra {
+                self.f.local_get(L_TMP0);
+                self.set_gpr(ra);
+            }
+            self.f.else_();
+            if !self.emulate_data {
+                self.f
+                    .local_get(L_TMP0)
+                    .i32_const(7)
+                    .i32_and()
+                    .i32_eqz()
+                    .if_(BlockType::Empty);
+                self.extra_depth += 1;
+            }
+            // Aligned (or EmulateData): two `FN_LWZ` calls warm the read TLB
+            // without mutating any architectural state on fault.
+            self.f
+                .local_get(L_CTX)
+                .local_get(L_TMP0)
+                .i32_const(pc as i32)
+                .call(FN_LWZ)
+                .local_set(L_TMP64);
+            self.check_mem_helper_fault(index, pc);
+            self.f
+                .local_get(L_TMP64)
+                .i64_const(32)
+                .i64_shl()
+                .local_set(ftmp0)
+                .local_get(L_CTX)
+                .local_get(L_TMP0)
+                .i32_const(4)
+                .i32_add()
+                .i32_const(pc as i32)
+                .call(FN_LWZ)
+                .local_set(L_TMP64);
+            self.check_mem_helper_fault(index, pc);
+            self.f
+                .local_get(ftmp0)
+                .local_get(L_TMP64)
+                .i64_const(0xffff_ffff)
+                .i64_and()
+                .i64_or();
+            self.set_fpr(frt);
+            if let Some(ra) = update_ra {
+                self.f.local_get(L_TMP0);
+                self.set_gpr(ra);
+            }
+            if !self.emulate_data {
+                self.f.else_();
+                self.emit_cold_step_fallback(index, pc, word);
+                self.extra_depth -= 1;
+                self.f.end();
+            }
+            self.extra_depth -= 1;
+            self.f.end();
+        }
+        if check_msr {
+            self.f.else_();
+            self.emit_cold_step_fallback(index, pc, word);
+            self.extra_depth -= 1;
+            self.f.end();
+            self.fp_available = true;
+        }
+        self.may_change_code = true;
+    }
+
+    /// Emit `stfs*` (`double == false`) or `stfd*` (`double == true`).
+    /// EA is in `L_TMP0`. `update_ra` updates `gpr[ra]` on the inline path only.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fp_store(
+        &mut self,
+        double: bool,
+        index: u32,
+        pc: u32,
+        word: u32,
+        frs: u8,
+        update_ra: Option<u8>,
+    ) {
+        let page_mask = (1u32 << WASM_DIRECT_PAGE_SHIFT) - 1;
+        let check_msr = !self.fp_available;
+        if !double {
+            let ftmp0 = self.ftmp0();
+            if check_msr {
+                self.get_msr_fp();
+                self.f.if_(BlockType::Empty);
+                self.extra_depth += 1;
+            }
+            // Fast exact single repack check (matches `PpcCpu::fp_single_bits`):
+            // normal single (exp in 897..=1150 && low 29 bits == 0) || ±0.0.
+            self.get_fpr(frs);
+            self.f
+                .local_tee(ftmp0)
+                .i64_const(52)
+                .i64_shr_u()
+                .i32_wrap_i64()
+                .i32_const(0x7ff)
+                .i32_and()
+                .local_tee(L_TMP1)
+                .i32_const(897)
+                .i32_sub()
+                .i32_const(254)
+                .i32_lt_u()
+                .local_get(ftmp0)
+                .i32_wrap_i64()
+                .i32_const(0x1fff_ffff)
+                .i32_and()
+                .i32_eqz()
+                .i32_and()
+                .local_get(ftmp0)
+                .i64_const(0x7fff_ffff_ffff_ffffu64 as i64)
+                .i64_and()
+                .i64_eqz()
+                .local_tee(L_TMP2)
+                .i32_or()
+                .if_(BlockType::Empty);
+            self.extra_depth += 1;
+            // Pack exact 32-bit IEEE single bits into `L_TMP3` (preserved across TLB check).
+            // sign = (bits >> 32) & 0x8000_0000
+            // normal = sign | ((exp - 896) << 23) | ((bits >> 29) & 0x7f_ffff)
+            // single = select(sign, normal, is_zero)
+            self.f
+                .local_get(ftmp0)
+                .i64_const(32)
+                .i64_shr_u()
+                .i32_wrap_i64()
+                .i32_const(0x8000_0000u32 as i32)
+                .i32_and()
+                .local_tee(L_TMP3)
+                .local_get(L_TMP3)
+                .local_get(L_TMP1)
+                .i32_const(896)
+                .i32_sub()
+                .i32_const(23)
+                .i32_shl()
+                .i32_or()
+                .local_get(ftmp0)
+                .i64_const(29)
+                .i64_shr_u()
+                .i32_wrap_i64()
+                .i32_const(0x7f_ffff)
+                .i32_and()
+                .i32_or()
+                .local_get(L_TMP2)
+                .select()
+                .local_set(L_TMP3);
+
+            self.emit_direct_tlb_hit_check(4, true);
+            self.f.if_(BlockType::Empty);
+            self.extra_depth += 1;
+            self.f
+                .local_get(L_TLB_PTR)
+                .local_get(L_TMP1)
+                .i32_add()
+                .i32_load(memarg(WasmDirectTlb::OFF_WRITE_BASES, 2))
+                .local_get(L_TMP0)
+                .i32_const(page_mask as i32)
+                .i32_and()
+                .i32_add()
+                .local_get(L_TMP3);
+            self.emit_bswap32();
+            self.f.i32_store(memarg(0, 0));
+            self.f.else_();
+            self.f
+                .local_get(L_CTX)
+                .local_get(L_TMP0)
+                .local_get(L_TMP3)
+                .i32_const(pc as i32)
+                .call(FN_STW)
+                .local_set(L_TMP64);
+            self.check_mem_helper_fault(index, pc);
+            self.extra_depth -= 1;
+            self.f.end();
+            if let Some(ra) = update_ra {
+                self.f.local_get(L_TMP0);
+                self.set_gpr(ra);
+            }
+            self.f.else_();
+            self.emit_cold_step_fallback(index, pc, word);
+            self.extra_depth -= 1;
+            self.f.end();
+            if check_msr {
+                self.f.else_();
+                self.emit_cold_step_fallback(index, pc, word);
+                self.extra_depth -= 1;
+                self.f.end();
+                self.fp_available = true;
+            }
+        } else {
+            // Double-precision store (`stfd`/`stfdu`/`stfdx`/`stfdux`):
+            // direct-TLB fast path, clean atomic fallback to `env.step` on miss or !MSR[FP].
+            if check_msr {
+                self.get_msr_fp();
+                self.f.if_(BlockType::Result(ValType::I32));
+                self.emit_direct_tlb_hit_check(8, true);
+                self.f.else_().i32_const(0).end();
+            } else {
+                self.emit_direct_tlb_hit_check(8, true);
+            }
+            self.f.if_(BlockType::Empty);
+            self.extra_depth += 1;
+            self.f
+                .local_get(L_TLB_PTR)
+                .local_get(L_TMP1)
+                .i32_add()
+                .i32_load(memarg(WasmDirectTlb::OFF_WRITE_BASES, 2))
+                .local_get(L_TMP0)
+                .i32_const(page_mask as i32)
+                .i32_and()
+                .i32_add()
+                .local_tee(L_TMP3);
+            self.get_fpr(frs);
+            self.f.i64_const(32).i64_shr_u().i32_wrap_i64();
+            self.emit_bswap32();
+            self.f.i32_store(memarg(0, 0)).local_get(L_TMP3);
+            self.get_fpr(frs);
+            self.f.i32_wrap_i64();
+            self.emit_bswap32();
+            self.f.i32_store(memarg(4, 0));
+            if let Some(ra) = update_ra {
+                self.f.local_get(L_TMP0);
+                self.set_gpr(ra);
+            }
+            self.f.else_();
+            self.emit_cold_step_fallback(index, pc, word);
+            self.extra_depth -= 1;
+            self.f.end();
+            self.fp_available = true;
+        }
+        self.may_change_code = true;
+    }
+
+    /// Emit `fmr`/`fneg`/`fabs`/`fnabs` (`op`: 0=fmr, 1=fneg, 2=fabs, 3=fnabs).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fp_move(
+        &mut self,
+        index: u32,
+        pc: u32,
+        word: u32,
+        frt: u8,
+        frb: u8,
+        op: u8,
+        rc: bool,
+    ) {
+        let check_msr = !self.fp_available;
+        if check_msr {
+            self.get_msr_fp();
+            self.f.if_(BlockType::Empty);
+            self.extra_depth += 1;
+        }
+        self.get_fpr(frb);
+        match op {
+            0 => {}
+            1 => {
+                self.f.i64_const((1u64 << 63) as i64).i64_xor();
+            }
+            2 => {
+                self.f.i64_const((!(1u64 << 63)) as i64).i64_and();
+            }
+            _ => {
+                self.f.i64_const((1u64 << 63) as i64).i64_or();
+            }
+        }
+        self.set_fpr(frt);
+        self.record_cr1_from_fpscr(rc);
+        if check_msr {
+            self.f.else_();
+            self.emit_cold_step_fallback(index, pc, word);
+            self.extra_depth -= 1;
+            self.f.end();
+            self.fp_available = true;
+            self.may_change_code = true;
+        }
+    }
+
+    /// Emit `fcmpu`/`fcmpo`: inline for non-NaN operands when `MSR[FP] != 0`,
+    /// cold `env.step` fallback for NaN or `!MSR[FP]`.
+    fn emit_fp_compare(&mut self, index: u32, pc: u32, word: u32, bf: u8, fra: u8, frb: u8) {
+        let check_msr = !self.fp_available;
+        self.f.i32_const(0).local_set(L_TMP0);
+        if check_msr {
+            self.get_msr_fp();
+            self.f.if_(BlockType::Empty);
+            self.extra_depth += 1;
+        }
+        // Both non-NaN iff `(a == a) && (b == b)`.
+        self.get_fpr(fra);
+        self.f.f64_reinterpret_i64();
+        self.get_fpr(fra);
+        self.f.f64_reinterpret_i64().f64_eq();
+        self.get_fpr(frb);
+        self.f.f64_reinterpret_i64();
+        self.get_fpr(frb);
+        self.f.f64_reinterpret_i64().f64_eq().i32_and();
+        self.f.if_(BlockType::Empty);
+        self.extra_depth += 1;
+        // L_TMP1 = (a < b), L_TMP2 = (a > b), L_TMP0 = nibble = select(8, select(4, 2, gt), lt)
+        self.get_fpr(fra);
+        self.f.f64_reinterpret_i64();
+        self.get_fpr(frb);
+        self.f.f64_reinterpret_i64().f64_lt().local_set(L_TMP1);
+        self.get_fpr(fra);
+        self.f.f64_reinterpret_i64();
+        self.get_fpr(frb);
+        self.f.f64_reinterpret_i64().f64_gt().local_set(L_TMP2);
+        self.f
+            .i32_const(8)
+            .i32_const(4)
+            .i32_const(2)
+            .local_get(L_TMP2)
+            .select()
+            .local_get(L_TMP1)
+            .select()
+            .local_tee(L_TMP0);
+        self.set_cr_field_from_stack(bf);
+        // Update FPSCR[FPCC] (bits 16..=19 = mask 0x0000_f000, shift 12).
+        self.get_fpscr();
+        self.f
+            .i32_const((!0x0000_f000u32) as i32)
+            .i32_and()
+            .local_get(L_TMP0)
+            .i32_const(12)
+            .i32_shl()
+            .i32_or();
+        self.set_fpscr();
+        self.f.i32_const(1).local_set(L_TMP0);
+        self.extra_depth -= 1;
+        self.f.end();
+        if check_msr {
+            self.extra_depth -= 1;
+            self.f.end();
+        }
+        self.f.local_get(L_TMP0).i32_eqz().if_(BlockType::Empty);
+        self.extra_depth += 1;
+        self.emit_cold_step_fallback(index, pc, word);
+        self.extra_depth -= 1;
+        self.f.end();
+        self.fp_available = true;
+        self.may_change_code = true;
+    }
+
+    /// Call an internal FP arithmetic/conversion helper returning `i64` (setting
+    /// `G_FP_OK` and `G_FPSCR`), commit `frt`/`fpscr`/`CR1` on success, or fall
+    /// back to `emit_cold_step_fallback` if `!MSR[FP]` or `G_FP_OK == 0`.
+    fn emit_fp_helper_op(
+        &mut self,
+        index: u32,
+        pc: u32,
+        word: u32,
+        frt: u8,
+        rc: bool,
+        emit_call: impl FnOnce(&mut Self),
+    ) {
+        let ftmp0 = self.ftmp0();
+        let check_msr = !self.fp_available;
+        if check_msr {
+            self.f.i32_const(0).local_set(L_TMP0);
+            self.get_msr_fp();
+            self.f.if_(BlockType::Empty);
+            self.extra_depth += 1;
+        }
+        emit_call(self);
+        self.f
+            .local_set(ftmp0)
+            .global_get(G_FP_OK)
+            .if_(BlockType::Empty);
+        self.extra_depth += 1;
+        self.f.local_get(ftmp0);
+        self.set_fpr(frt);
+        self.f.global_get(G_FPSCR);
+        self.set_fpscr();
+        self.record_cr1_from_fpscr(rc);
+        if check_msr {
+            self.f.i32_const(1).local_set(L_TMP0);
+        } else {
+            self.f.else_();
+            self.emit_cold_step_fallback(index, pc, word);
+        }
+        self.extra_depth -= 1;
+        self.f.end();
+        if check_msr {
+            self.extra_depth -= 1;
+            self.f.end();
+            self.f.local_get(L_TMP0).i32_eqz().if_(BlockType::Empty);
+            self.extra_depth += 1;
+            self.emit_cold_step_fallback(index, pc, word);
+            self.extra_depth -= 1;
+            self.f.end();
+        }
+        self.fp_available = true;
         self.may_change_code = true;
     }
 
@@ -2055,6 +3043,216 @@ impl<'a> Emitter<'a> {
                 self.f.local_get(L_TMP0);
                 self.set_gpr(ra);
             }
+            PpcInstr::Lmw { rt, ra, d } if ra < rt => {
+                self.compute_d_ea(ra, d);
+                self.emit_lmw(index, pc, word, rt);
+            }
+            PpcInstr::Stmw { rs, ra, d } => {
+                self.compute_d_ea(ra, d);
+                self.emit_stmw(index, pc, word, rs);
+            }
+            // Floating-point loads & stores.
+            PpcInstr::Lfs { frt, ra, d } => {
+                self.compute_d_ea(ra, d);
+                self.emit_fp_load(false, index, pc, word, frt, None);
+            }
+            PpcInstr::Lfd { frt, ra, d } => {
+                self.compute_d_ea(ra, d);
+                self.emit_fp_load(true, index, pc, word, frt, None);
+            }
+            PpcInstr::Lfsx { frt, ra, rb } => {
+                self.compute_x_ea(ra, rb);
+                self.emit_fp_load(false, index, pc, word, frt, None);
+            }
+            PpcInstr::Lfdx { frt, ra, rb } => {
+                self.compute_x_ea(ra, rb);
+                self.emit_fp_load(true, index, pc, word, frt, None);
+            }
+            PpcInstr::Lfsu { frt, ra, d } if ra != 0 => {
+                self.compute_d_ea(ra, d);
+                self.emit_fp_load(false, index, pc, word, frt, Some(ra));
+            }
+            PpcInstr::Lfdu { frt, ra, d } if ra != 0 => {
+                self.compute_d_ea(ra, d);
+                self.emit_fp_load(true, index, pc, word, frt, Some(ra));
+            }
+            PpcInstr::Lfsux { frt, ra, rb } if ra != 0 => {
+                self.compute_x_ea(ra, rb);
+                self.emit_fp_load(false, index, pc, word, frt, Some(ra));
+            }
+            PpcInstr::Lfdux { frt, ra, rb } if ra != 0 => {
+                self.compute_x_ea(ra, rb);
+                self.emit_fp_load(true, index, pc, word, frt, Some(ra));
+            }
+            PpcInstr::Stfs { frs, ra, d } => {
+                self.compute_d_ea(ra, d);
+                self.emit_fp_store(false, index, pc, word, frs, None);
+            }
+            PpcInstr::Stfd { frs, ra, d } => {
+                self.compute_d_ea(ra, d);
+                self.emit_fp_store(true, index, pc, word, frs, None);
+            }
+            PpcInstr::Stfsx { frs, ra, rb } => {
+                self.compute_x_ea(ra, rb);
+                self.emit_fp_store(false, index, pc, word, frs, None);
+            }
+            PpcInstr::Stfdx { frs, ra, rb } => {
+                self.compute_x_ea(ra, rb);
+                self.emit_fp_store(true, index, pc, word, frs, None);
+            }
+            PpcInstr::Stfsu { frs, ra, d } if ra != 0 => {
+                self.compute_d_ea(ra, d);
+                self.emit_fp_store(false, index, pc, word, frs, Some(ra));
+            }
+            PpcInstr::Stfdu { frs, ra, d } if ra != 0 => {
+                self.compute_d_ea(ra, d);
+                self.emit_fp_store(true, index, pc, word, frs, Some(ra));
+            }
+            PpcInstr::Stfsux { frs, ra, rb } if ra != 0 => {
+                self.compute_x_ea(ra, rb);
+                self.emit_fp_store(false, index, pc, word, frs, Some(ra));
+            }
+            PpcInstr::Stfdux { frs, ra, rb } if ra != 0 => {
+                self.compute_x_ea(ra, rb);
+                self.emit_fp_store(true, index, pc, word, frs, Some(ra));
+            }
+            // Floating-point moves.
+            PpcInstr::Fmr { frt, frb, rc } => {
+                self.emit_fp_move(index, pc, word, frt, frb, 0, rc);
+            }
+            PpcInstr::Fneg { frt, frb, rc } => {
+                self.emit_fp_move(index, pc, word, frt, frb, 1, rc);
+            }
+            PpcInstr::Fabs { frt, frb, rc } => {
+                self.emit_fp_move(index, pc, word, frt, frb, 2, rc);
+            }
+            PpcInstr::Fnabs { frt, frb, rc } => {
+                self.emit_fp_move(index, pc, word, frt, frb, 3, rc);
+            }
+            // Floating-point comparisons.
+            PpcInstr::Fcmpu { bf, fra, frb } | PpcInstr::Fcmpo { bf, fra, frb } => {
+                self.emit_fp_compare(index, pc, word, bf, fra, frb);
+            }
+            // Single-precision floating-point binary arithmetic.
+            PpcInstr::Fadds { frt, fra, frb, rc }
+            | PpcInstr::Fsubs { frt, fra, frb, rc }
+            | PpcInstr::Fdivs { frt, fra, frb, rc }
+            | PpcInstr::Fmuls {
+                frt,
+                fra,
+                frc: frb,
+                rc,
+            } => {
+                let op = match instr {
+                    PpcInstr::Fadds { .. } => 0,
+                    PpcInstr::Fsubs { .. } => 1,
+                    PpcInstr::Fmuls { .. } => 2,
+                    _ => 3,
+                };
+                let helper = self
+                    .fp_helpers
+                    .single_binary
+                    .expect("single_binary helper missing");
+                self.emit_fp_helper_op(index, pc, word, frt, rc, |e| {
+                    e.get_fpr(fra);
+                    e.get_fpr(frb);
+                    e.get_fpscr();
+                    e.f.i32_const(op).call(helper);
+                });
+            }
+            // Single-precision floating-point fused multiply-add.
+            PpcInstr::Fmadds {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fmsubs {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fnmadds {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fnmsubs {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            } => {
+                let subtract_b =
+                    i32::from(matches!(instr, PpcInstr::Fmsubs { .. } | PpcInstr::Fnmsubs { .. }));
+                let negate_res = i32::from(matches!(
+                    instr,
+                    PpcInstr::Fnmadds { .. } | PpcInstr::Fnmsubs { .. }
+                ));
+                let flags = subtract_b | (negate_res << 1);
+                let helper = self
+                    .fp_helpers
+                    .single_mul_add
+                    .expect("single_mul_add helper missing");
+                self.emit_fp_helper_op(index, pc, word, frt, rc, |e| {
+                    e.get_fpr(fra);
+                    e.get_fpr(frc);
+                    e.get_fpr(frb);
+                    e.get_fpscr();
+                    e.f.i32_const(flags).call(helper);
+                });
+            }
+            PpcInstr::Frsp { frt, frb, rc } => {
+                let helper = self.fp_helpers.frsp.expect("frsp helper missing");
+                self.emit_fp_helper_op(index, pc, word, frt, rc, |e| {
+                    e.get_fpr(frb);
+                    e.get_fpscr();
+                    e.f.call(helper);
+                });
+            }
+            // Double-precision floating-point binary arithmetic.
+            PpcInstr::Fadd { frt, fra, frb, rc }
+            | PpcInstr::Fsub { frt, fra, frb, rc }
+            | PpcInstr::Fdiv { frt, fra, frb, rc }
+            | PpcInstr::Fmul {
+                frt,
+                fra,
+                frc: frb,
+                rc,
+            } => {
+                let op = match instr {
+                    PpcInstr::Fadd { .. } => 0,
+                    PpcInstr::Fsub { .. } => 1,
+                    PpcInstr::Fmul { .. } => 2,
+                    _ => 3,
+                };
+                let helper = self
+                    .fp_helpers
+                    .double_binary
+                    .expect("double_binary helper missing");
+                self.emit_fp_helper_op(index, pc, word, frt, rc, |e| {
+                    e.get_fpr(fra);
+                    e.get_fpr(frb);
+                    e.get_fpscr();
+                    e.f.i32_const(op).call(helper);
+                });
+            }
+            // Floating-point to integer conversions.
+            PpcInstr::Fctiw { frt, frb, rc } | PpcInstr::Fctiwz { frt, frb, rc } => {
+                let toward_zero = i32::from(matches!(instr, PpcInstr::Fctiwz { .. }));
+                let helper = self.fp_helpers.fctiw.expect("fctiw helper missing");
+                self.emit_fp_helper_op(index, pc, word, frt, rc, |e| {
+                    e.get_fpr(frb);
+                    e.get_fpscr();
+                    e.f.i32_const(toward_zero).call(helper);
+                });
+            }
             _ => {
                 self.pc_written = prev_pc_written;
                 return false;
@@ -2074,6 +3272,7 @@ impl<'a> Emitter<'a> {
         self.pending_cycles = 0;
         self.pc_written = false;
         self.may_change_code = false;
+        self.fp_available = false;
 
         for (offset, &word) in words.iter().enumerate() {
             let pc = start_pc.wrapping_add(offset as u32 * 4);
@@ -2184,6 +3383,10 @@ pub fn compile_region(spec: &RegionSpec, emulate_data: bool) -> Option<Vec<u8>> 
     // Type 3: code_changed(ctx: i32) -> i32
     types.ty().function([ValType::I32], [ValType::I32]);
 
+    let (fp_helpers, fp_func_type_indices) =
+        plan_fp_helpers(usage.fp_helpers, &mut types, 4, FN_RUN + 1);
+    let fp_globals = build_fp_globals(usage.fp_helpers);
+
     let mut imports = ImportSection::new();
     imports.import(
         "env",
@@ -2208,25 +3411,33 @@ pub fn compile_region(spec: &RegionSpec, emulate_data: bool) -> Option<Vec<u8>> 
 
     let mut functions = FunctionSection::new();
     functions.function(0);
+    for ty_idx in fp_func_type_indices {
+        functions.function(ty_idx);
+    }
 
     let mut exports = ExportSection::new();
     exports.export("run", ExportKind::Func, FN_RUN);
 
     // Fixed scratch locals: 9 i32 (indices 2..11), 3 i64 (indices 11..14),
-    // followed by `regs.total_i32_reg_locals` cached register i32 locals.
+    // followed by cached i32 register locals and optional i64 FPR locals.
     let mut locals = vec![(9u32, ValType::I32), (3u32, ValType::I64)];
     if regs.total_i32_reg_locals > 0 {
         locals.push((regs.total_i32_reg_locals, ValType::I32));
+    }
+    if regs.total_i64_reg_locals > 0 {
+        locals.push((regs.total_i64_reg_locals, ValType::I64));
     }
 
     let mut func = Function::new(locals);
     let mut emitter = Emitter {
         f: func.instructions(),
         regs: &regs,
+        fp_helpers,
         emulate_data,
         pending_cycles: 0,
         pc_written: false,
         may_change_code: false,
+        fp_available: false,
         exit_depth: 0,
         dispatch_depth: None,
         extra_depth: 0,
@@ -2333,11 +3544,17 @@ pub fn compile_region(spec: &RegionSpec, emulate_data: bool) -> Option<Vec<u8>> 
 
     let mut codes = CodeSection::new();
     codes.function(&func);
+    for helper_fn in emit_fp_helper_functions(fp_helpers) {
+        codes.function(&helper_fn);
+    }
 
     let mut module = Module::new();
     module.section(&types);
     module.section(&imports);
     module.section(&functions);
+    if let Some(globals) = fp_globals {
+        module.section(&globals);
+    }
     module.section(&exports);
     module.section(&codes);
     Some(module.finish())

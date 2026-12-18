@@ -8,6 +8,7 @@
 
 mod abi;
 mod emit;
+mod fp_emit;
 mod manager;
 
 pub use abi::{
@@ -41,6 +42,22 @@ mod tests {
         wasmparser::Validator::new()
             .validate_all(&bytes)
             .expect("single-block loop module must validate");
+        // Pure-integer regions must not emit any FP globals or extra helper functions.
+        let mut defined_funcs = 0u32;
+        let mut has_globals = false;
+        for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+            match payload.expect("valid wasm payload") {
+                wasmparser::Payload::FunctionSection(reader) => {
+                    defined_funcs += reader.count();
+                }
+                wasmparser::Payload::GlobalSection(_) => {
+                    has_globals = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(defined_funcs, 1, "pure-integer region must emit only FN_RUN");
+        assert!(!has_globals, "pure-integer region must emit zero globals");
 
         // Multi-block loop with stores, multiplies, rotates, comparisons, and step fallback:
         let multi = vec![
@@ -424,5 +441,92 @@ mod tests {
         assert_eq!(cpu.gpr[4], 7);
         assert_eq!(mgr.stats().region_runs, 2);
         assert_eq!(mgr.stats().region_instructions, 24);
+    }
+
+    #[test]
+    fn declined_acyclic_slot_skips_reprobe_and_rearms_on_new_edge_or_invalidation() {
+        // Straight-line block `0x1000 -> 0x1008 -> 0x2000` is acyclic and gets
+        // declined once. Repeated observations of the same edge must not re-scan,
+        // while a newly observed back-edge `0x1008 -> 0x1000` must re-arm and
+        // compile the newly formed loop.
+        let words: [u32; 4] = [
+            0x3863_0001, // addi r3, r3, 1
+            0x4800_0004, // b 0x1008
+            0x3863_0002, // addi r3, r3, 2
+            0x4182_fff4, // beq 0x1000 (falls through to 0x1010 or loops to 0x1000)
+        ];
+        let mut mem = PpcSectionMem::new();
+        mem.add_readonly_region(0x1000, words.iter().flat_map(|w| w.to_be_bytes()).collect());
+        let token = mem.instruction_cache_token(0x1000).unwrap();
+        let mut mgr = WasmJitManager::new(WasmJitConfig {
+            hot_threshold: 2,
+            max_pending: 4,
+        });
+
+        // Observe only the acyclic exit path 32 times (well past 8x hot_threshold).
+        for _ in 0..32 {
+            mgr.observe_block(&mut mem, 0x1000, token, &words[0..2], 0x1008, Some(2), false);
+            mgr.observe_block(&mut mem, 0x1008, token, &words[2..4], 0x1010, None, false);
+        }
+        assert_eq!(mgr.stats().regions_queued, 0);
+
+        // Now observe the back-edge `0x1008 -> 0x1000`: must re-arm `0x1008` and
+        // discover the cycle `(0x1008 -> 0x1000 -> 0x1008)`.
+        for _ in 0..4 {
+            mgr.observe_block(&mut mem, 0x1000, token, &words[0..2], 0x1008, Some(2), false);
+            mgr.observe_block(&mut mem, 0x1008, token, &words[2..4], 0x1000, Some(2), false);
+        }
+        assert_eq!(mgr.stats().regions_queued, 1);
+        let jobs = mgr.take_pending_compiles();
+        assert_eq!(jobs.len(), 1);
+        wasmparser::Validator::new()
+            .validate_all(&jobs[0].wasm_bytes)
+            .expect("re-armed loop must validate");
+
+        // Also verify `invalidate_range` and `invalidate_all` reset `Declined`
+        // slots when code at the exact same PC/edge is later patched into a loop.
+        let mut mgr2 = WasmJitManager::new(WasmJitConfig {
+            hot_threshold: 2,
+            max_pending: 4,
+        });
+        let acyclic: [u32; 2] = [0x3863_0001, 0x4800_0004]; // addi r3,r3,1; b 0x2008
+        let mut mem2 = PpcSectionMem::new();
+        mem2.add_readonly_region(0x2000, acyclic.iter().flat_map(|w| w.to_be_bytes()).collect());
+        let tok2 = mem2.instruction_cache_token(0x2000).unwrap();
+        for _ in 0..8 {
+            mgr2.observe_block(&mut mem2, 0x2000, tok2, &acyclic, 0x2008, None, false);
+        }
+        assert_eq!(mgr2.stats().regions_queued, 0);
+
+        // Patch 0x2000 into a self-loop (`bdnz 0x2000`) and invalidate its range.
+        let cyclic: [u32; 2] = [0x3863_0001, 0x4200_fffc];
+        mem2.add_readonly_region(0x2000, cyclic.iter().flat_map(|w| w.to_be_bytes()).collect());
+        let tok2_new = mem2.instruction_cache_token(0x2000).unwrap();
+        mgr2.invalidate_range(0x2000, 8);
+        for _ in 0..2 {
+            mgr2.observe_block(&mut mem2, 0x2000, tok2_new, &cyclic, 0x2000, Some(2), false);
+        }
+        assert_eq!(mgr2.stats().regions_queued, 1);
+        let _ = mgr2.take_pending_compiles();
+
+        // Also verify `invalidate_all` clears declined state on another declined slot.
+        let mut mgr3 = WasmJitManager::new(WasmJitConfig {
+            hot_threshold: 2,
+            max_pending: 4,
+        });
+        let mut mem3 = PpcSectionMem::new();
+        mem3.add_readonly_region(0x3000, acyclic.iter().flat_map(|w| w.to_be_bytes()).collect());
+        let tok3 = mem3.instruction_cache_token(0x3000).unwrap();
+        for _ in 0..8 {
+            mgr3.observe_block(&mut mem3, 0x3000, tok3, &acyclic, 0x3008, None, false);
+        }
+        assert_eq!(mgr3.stats().regions_queued, 0);
+        mem3.add_readonly_region(0x3000, cyclic.iter().flat_map(|w| w.to_be_bytes()).collect());
+        let tok3_new = mem3.instruction_cache_token(0x3000).unwrap();
+        mgr3.invalidate_all();
+        for _ in 0..2 {
+            mgr3.observe_block(&mut mem3, 0x3000, tok3_new, &cyclic, 0x3000, Some(2), false);
+        }
+        assert_eq!(mgr3.stats().regions_queued, 1);
     }
 }
