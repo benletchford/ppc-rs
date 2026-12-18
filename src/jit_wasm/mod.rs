@@ -56,7 +56,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(defined_funcs, 1, "pure-integer region must emit only FN_RUN");
+        assert_eq!(
+            defined_funcs, 1,
+            "pure-integer region must emit only FN_RUN"
+        );
         assert!(!has_globals, "pure-integer region must emit zero globals");
 
         // Multi-block loop with stores, multiplies, rotates, comparisons, and step fallback:
@@ -465,7 +468,15 @@ mod tests {
 
         // Observe only the acyclic exit path 32 times (well past 8x hot_threshold).
         for _ in 0..32 {
-            mgr.observe_block(&mut mem, 0x1000, token, &words[0..2], 0x1008, Some(2), false);
+            mgr.observe_block(
+                &mut mem,
+                0x1000,
+                token,
+                &words[0..2],
+                0x1008,
+                Some(2),
+                false,
+            );
             mgr.observe_block(&mut mem, 0x1008, token, &words[2..4], 0x1010, None, false);
         }
         assert_eq!(mgr.stats().regions_queued, 0);
@@ -473,8 +484,24 @@ mod tests {
         // Now observe the back-edge `0x1008 -> 0x1000`: must re-arm `0x1008` and
         // discover the cycle `(0x1008 -> 0x1000 -> 0x1008)`.
         for _ in 0..4 {
-            mgr.observe_block(&mut mem, 0x1000, token, &words[0..2], 0x1008, Some(2), false);
-            mgr.observe_block(&mut mem, 0x1008, token, &words[2..4], 0x1000, Some(2), false);
+            mgr.observe_block(
+                &mut mem,
+                0x1000,
+                token,
+                &words[0..2],
+                0x1008,
+                Some(2),
+                false,
+            );
+            mgr.observe_block(
+                &mut mem,
+                0x1008,
+                token,
+                &words[2..4],
+                0x1000,
+                Some(2),
+                false,
+            );
         }
         assert_eq!(mgr.stats().regions_queued, 1);
         let jobs = mgr.take_pending_compiles();
@@ -491,7 +518,10 @@ mod tests {
         });
         let acyclic: [u32; 2] = [0x3863_0001, 0x4800_0004]; // addi r3,r3,1; b 0x2008
         let mut mem2 = PpcSectionMem::new();
-        mem2.add_readonly_region(0x2000, acyclic.iter().flat_map(|w| w.to_be_bytes()).collect());
+        mem2.add_readonly_region(
+            0x2000,
+            acyclic.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
         let tok2 = mem2.instruction_cache_token(0x2000).unwrap();
         for _ in 0..8 {
             mgr2.observe_block(&mut mem2, 0x2000, tok2, &acyclic, 0x2008, None, false);
@@ -500,7 +530,10 @@ mod tests {
 
         // Patch 0x2000 into a self-loop (`bdnz 0x2000`) and invalidate its range.
         let cyclic: [u32; 2] = [0x3863_0001, 0x4200_fffc];
-        mem2.add_readonly_region(0x2000, cyclic.iter().flat_map(|w| w.to_be_bytes()).collect());
+        mem2.add_readonly_region(
+            0x2000,
+            cyclic.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
         let tok2_new = mem2.instruction_cache_token(0x2000).unwrap();
         mgr2.invalidate_range(0x2000, 8);
         for _ in 0..2 {
@@ -515,13 +548,19 @@ mod tests {
             max_pending: 4,
         });
         let mut mem3 = PpcSectionMem::new();
-        mem3.add_readonly_region(0x3000, acyclic.iter().flat_map(|w| w.to_be_bytes()).collect());
+        mem3.add_readonly_region(
+            0x3000,
+            acyclic.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
         let tok3 = mem3.instruction_cache_token(0x3000).unwrap();
         for _ in 0..8 {
             mgr3.observe_block(&mut mem3, 0x3000, tok3, &acyclic, 0x3008, None, false);
         }
         assert_eq!(mgr3.stats().regions_queued, 0);
-        mem3.add_readonly_region(0x3000, cyclic.iter().flat_map(|w| w.to_be_bytes()).collect());
+        mem3.add_readonly_region(
+            0x3000,
+            cyclic.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
         let tok3_new = mem3.instruction_cache_token(0x3000).unwrap();
         mgr3.invalidate_all();
         for _ in 0..2 {

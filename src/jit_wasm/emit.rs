@@ -17,8 +17,8 @@ use super::abi::{
     WasmDirectTlb, WasmExecCtx,
 };
 use super::fp_emit::{
-    FpHelperIndices, FpHelpersNeeded, G_FP_OK, G_FPSCR, build_fp_globals,
-    emit_fp_helper_functions, plan_fp_helpers,
+    FpHelperIndices, FpHelpersNeeded, G_FP_OK, G_FPSCR, build_fp_globals, emit_fp_helper_functions,
+    plan_fp_helpers,
 };
 use crate::jit_region::RegionSpec;
 use crate::{PPC_MSR_FP_AVAILABLE_MASK, PpcCpu, PpcInstr, decode};
@@ -879,7 +879,10 @@ impl<'a> Emitter<'a> {
             }
         }
         if self.regs.write_fpscr {
-            let local = self.regs.fpscr_local.expect("written FPSCR must have a local");
+            let local = self
+                .regs
+                .fpscr_local
+                .expect("written FPSCR must have a local");
             self.f
                 .local_get(L_STATE)
                 .local_get(local)
@@ -1877,16 +1880,7 @@ impl<'a> Emitter<'a> {
 
     /// Emit `fmr`/`fneg`/`fabs`/`fnabs` (`op`: 0=fmr, 1=fneg, 2=fabs, 3=fnabs).
     #[allow(clippy::too_many_arguments)]
-    fn emit_fp_move(
-        &mut self,
-        index: u32,
-        pc: u32,
-        word: u32,
-        frt: u8,
-        frb: u8,
-        op: u8,
-        rc: bool,
-    ) {
+    fn emit_fp_move(&mut self, index: u32, pc: u32, word: u32, frt: u8, frb: u8, op: u8, rc: bool) {
         let check_msr = !self.fp_available;
         if check_msr {
             self.get_msr_fp();
@@ -3189,8 +3183,10 @@ impl<'a> Emitter<'a> {
                 frb,
                 rc,
             } => {
-                let subtract_b =
-                    i32::from(matches!(instr, PpcInstr::Fmsubs { .. } | PpcInstr::Fnmsubs { .. }));
+                let subtract_b = i32::from(matches!(
+                    instr,
+                    PpcInstr::Fmsubs { .. } | PpcInstr::Fnmsubs { .. }
+                ));
                 let negate_res = i32::from(matches!(
                     instr,
                     PpcInstr::Fnmadds { .. } | PpcInstr::Fnmsubs { .. }

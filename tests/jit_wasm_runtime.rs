@@ -215,10 +215,10 @@ fn wasm_regions_match_interpreter_across_isa_and_memory_modes() {
         0x3a31_0001, // addi r17, r17, 1
         // Native fadd (f1 = f1 + f2) plus step fallback (`addo r18, r18, r17`)
         // followed by inline addi + bdnz to verify both native FP and step reload!
-        0xfc21_102a,               // fadd f1, f1, f2 (native Wasm)
+        0xfc21_102a,                      // fadd f1, f1, f2 (native Wasm)
         x_form(18, 18, 17, 266 | 512, 0), // addo r18, r18, r17 (step fallback)
-        0x3a52_0003,               // addi r18, r18, 3
-        0x4200_ff60,               // bdnz 0x1000 (patched below)
+        0x3a52_0003,                      // addi r18, r18, 3
+        0x4200_ff60,                      // bdnz 0x1000 (patched below)
     ];
     let b0_pc = 0x1000u32;
     let b1_pc = b0_pc + (block0.len() as u32) * 4;
@@ -1027,23 +1027,23 @@ fn native_fp_single_double_loads_stores_moves_compares_and_conversions_match_int
     // and fctiw/fctiwz across all 4 FPSCR rounding modes!
     let mut block0: Vec<u32> = vec![
         // Single & double loads: D, X, U, UX
-        d_form(48, 1, 3, 0),            // lfs f1, 0(r3)
-        d_form(49, 2, 3, 4),            // lfsu f2, 4(r3)
-        x_form(31, 3, 3, 5, 535, 0),    // lfsx f3, r3, r5
-        x_form(31, 4, 3, 5, 567, 0),    // lfsux f4, r3, r5
-        d_form(50, 5, 6, 0),            // lfd f5, 0(r6)
-        d_form(51, 6, 6, 8),            // lfdu f6, 8(r6)
-        x_form(31, 7, 6, 7, 599, 0),    // lfdx f7, r6, r7 (r6 + 8)
-        x_form(31, 8, 6, 9, 631, 0),    // lfdux f8, r6, r9 (r6 += 16 -> distinct from f7!)
+        d_form(48, 1, 3, 0),         // lfs f1, 0(r3)
+        d_form(49, 2, 3, 4),         // lfsu f2, 4(r3)
+        x_form(31, 3, 3, 5, 535, 0), // lfsx f3, r3, r5
+        x_form(31, 4, 3, 5, 567, 0), // lfsux f4, r3, r5
+        d_form(50, 5, 6, 0),         // lfd f5, 0(r6)
+        d_form(51, 6, 6, 8),         // lfdu f6, 8(r6)
+        x_form(31, 7, 6, 7, 599, 0), // lfdx f7, r6, r7 (r6 + 8)
+        x_form(31, 8, 6, 9, 631, 0), // lfdux f8, r6, r9 (r6 += 16 -> distinct from f7!)
         // FP moves (with and without Rc -> CR1)
-        x_form(63, 9, 0, 1, 72, 0),     // fmr f9, f1
-        x_form(63, 10, 0, 2, 40, 1),    // fneg. f10, f2
-        x_form(63, 11, 0, 10, 264, 0),  // fabs f11, f10
-        x_form(63, 12, 0, 11, 136, 1),  // fnabs. f12, f11
+        x_form(63, 9, 0, 1, 72, 0),    // fmr f9, f1
+        x_form(63, 10, 0, 2, 40, 1),   // fneg. f10, f2
+        x_form(63, 11, 0, 10, 264, 0), // fabs f11, f10
+        x_form(63, 12, 0, 11, 136, 1), // fnabs. f12, f11
         // Single-precision binary ops: fadds, fsubs, fmuls, fdivs
-        a_form(59, 13, 1, 2, 0, 21, 0), // fadds f13, f1, f2
-        a_form(59, 14, 1, 3, 0, 20, 1), // fsubs. f14, f1, f3
-        a_form(59, 15, 2, 0, 3, 25, 0), // fmuls f15, f2, f3
+        a_form(59, 13, 1, 2, 0, 21, 0),  // fadds f13, f1, f2
+        a_form(59, 14, 1, 3, 0, 20, 1),  // fsubs. f14, f1, f3
+        a_form(59, 15, 2, 0, 3, 25, 0),  // fmuls f15, f2, f3
         a_form(59, 16, 13, 4, 0, 18, 0), // fdivs f16, f13, f4
         // PowerPC int32 -> f32 `fsubs` idiom (double operands -> single result)
         a_form(59, 17, 5, 6, 0, 20, 0), // fsubs f17, f5, f6
@@ -1053,11 +1053,11 @@ fn native_fp_single_double_loads_stores_moves_compares_and_conversions_match_int
         a_form(59, 20, 3, 1, 2, 31, 0), // fnmadds f20, f3, f2, f1
         a_form(59, 21, 4, 3, 2, 30, 0), // fnmsubs f21, f4, f2, f3
         // frsp on double-precision value
-        x_form(63, 22, 0, 7, 12, 0),    // frsp f22, f7
+        x_form(63, 22, 0, 7, 12, 0), // frsp f22, f7
         // Double-precision binary ops: fadd, fsub, fmul, fdiv (incl. exact & inexact)
-        a_form(63, 23, 5, 7, 0, 21, 0), // fadd f23, f5, f7
-        a_form(63, 24, 7, 8, 0, 20, 1), // fsub. f24, f7, f8
-        a_form(63, 25, 7, 0, 8, 25, 0), // fmul f25, f7, f8
+        a_form(63, 23, 5, 7, 0, 21, 0),  // fadd f23, f5, f7
+        a_form(63, 24, 7, 8, 0, 20, 1),  // fsub. f24, f7, f8
+        a_form(63, 25, 7, 0, 8, 25, 0),  // fmul f25, f7, f8
         a_form(63, 26, 24, 8, 0, 18, 0), // fdiv f26, f24, f8
         // Exact cancellation to zero (fsub f27, f23, f23) + zero operand ops (0 / x, 0 * x, 0 + x)
         a_form(63, 27, 23, 23, 0, 20, 0), // fsub f27, f23, f23 -> +0.0
@@ -1069,18 +1069,18 @@ fn native_fp_single_double_loads_stores_moves_compares_and_conversions_match_int
         x_form(63, 3 << 2, 23, 25, 32, 0), // fcmpo cr3, f23, f25
         x_form(63, 4 << 2, 27, 27, 0, 0),  // fcmpu cr4, f27, f27 (0 == 0)
         // Conversions: fctiwz & fctiw
-        x_form(63, 28, 0, 25, 15, 0),   // fctiwz f28, f25
-        x_form(63, 29, 0, 26, 14, 1),   // fctiw. f29, f26
+        x_form(63, 28, 0, 25, 15, 0), // fctiwz f28, f25
+        x_form(63, 29, 0, 26, 14, 1), // fctiw. f29, f26
         // Single & double stores: D, X, U, UX
-        d_form(52, 18, 4, 0),           // stfs f18, 0(r4)
-        d_form(53, 19, 4, 4),           // stfsu f19, 4(r4)
-        x_form(31, 20, 4, 5, 663, 0),   // stfsx f20, r4, r5
-        x_form(31, 21, 4, 5, 695, 0),   // stfsux f21, r4, r5
-        d_form(54, 23, 8, 0),           // stfd f23, 0(r8)
-        d_form(55, 25, 8, 8),           // stfdu f25, 8(r8)
-        x_form(31, 26, 8, 7, 727, 0),   // stfdx f26, r8, r7
-        x_form(31, 29, 8, 7, 759, 0),   // stfdux f29, r8, r7
-        0x4200_0000,                    // bdnz (patched below)
+        d_form(52, 18, 4, 0),         // stfs f18, 0(r4)
+        d_form(53, 19, 4, 4),         // stfsu f19, 4(r4)
+        x_form(31, 20, 4, 5, 663, 0), // stfsx f20, r4, r5
+        x_form(31, 21, 4, 5, 695, 0), // stfsux f21, r4, r5
+        d_form(54, 23, 8, 0),         // stfd f23, 0(r8)
+        d_form(55, 25, 8, 8),         // stfdu f25, 8(r8)
+        x_form(31, 26, 8, 7, 727, 0), // stfdx f26, r8, r7
+        x_form(31, 29, 8, 7, 759, 0), // stfdux f29, r8, r7
+        0x4200_0000,                  // bdnz (patched below)
     ];
 
     let entry_pc = 0x1000u32;
@@ -1299,13 +1299,13 @@ fn fp_fallbacks_msr_unavailable_nan_promotion_and_lmw_stmw_match_interpreter() {
     // 1. `lfs` NaN sign + payload preservation (both quiet and signaling NaN) +
     //    `lmw` / `stmw` single-page direct-TLB fast path (`stepCalls == 0`).
     let mut block_nan_lmw: Vec<u32> = vec![
-        d_form(48, 1, 3, 0),   // lfs f1, 0(r3)  (negative sNaN payload)
-        d_form(48, 2, 3, 4),   // lfs f2, 4(r3)  (positive qNaN payload)
-        d_form(48, 3, 3, 8),   // lfs f3, 8(r3)  (-Inf)
-        d_form(48, 4, 3, 12),  // lfs f4, 12(r3) (single subnormal)
-        d_form(47, 28, 4, 0),  // stmw r28, 0(r4)
-        d_form(46, 28, 5, 0),  // lmw r28, 0(r5)
-        0x4200_0000,           // bdnz
+        d_form(48, 1, 3, 0),  // lfs f1, 0(r3)  (negative sNaN payload)
+        d_form(48, 2, 3, 4),  // lfs f2, 4(r3)  (positive qNaN payload)
+        d_form(48, 3, 3, 8),  // lfs f3, 8(r3)  (-Inf)
+        d_form(48, 4, 3, 12), // lfs f4, 12(r3) (single subnormal)
+        d_form(47, 28, 4, 0), // stmw r28, 0(r4)
+        d_form(46, 28, 5, 0), // lmw r28, 0(r5)
+        0x4200_0000,          // bdnz
     ];
     let halt_1 = entry_pc + (block_nan_lmw.len() as u32) * 4;
     let disp_1 = entry_pc.wrapping_sub(halt_1 - 4) & 0xfffc;
@@ -1502,22 +1502,22 @@ fn fp_vertex_transform_v8_benchmark_matches_interpreter_sha256() {
     };
 
     let mut block0: Vec<u32> = vec![
-        d_form(49, 1, 3, 4),            // lfsu f1, 4(r3)
+        d_form(49, 1, 3, 4),             // lfsu f1, 4(r3)
         a_form(59, 2, 1, 11, 10, 29, 0), // fmadds f2, f1, f10, f11
-        a_form(59, 3, 2, 0, 12, 25, 0), // fmuls f3, f2, f12
-        a_form(59, 4, 4, 3, 0, 21, 0),  // fadds f4, f4, f3
-        x_form(63, 0, 3, 13, 0, 0),     // fcmpu cr0, f3, f13
-        x_form(63, 5, 0, 3, 15, 0),     // fctiwz f5, f3
-        d_form(53, 3, 4, 4),            // stfsu f3, 4(r4)
-        0x4200_0000,                    // bdnz
+        a_form(59, 3, 2, 0, 12, 25, 0),  // fmuls f3, f2, f12
+        a_form(59, 4, 4, 3, 0, 21, 0),   // fadds f4, f4, f3
+        x_form(63, 0, 3, 13, 0, 0),      // fcmpu cr0, f3, f13
+        x_form(63, 5, 0, 3, 15, 0),      // fctiwz f5, f3
+        d_form(53, 3, 4, 4),             // stfsu f3, 4(r4)
+        0x4200_0000,                     // bdnz
     ];
     let entry_pc = 0x1000u32;
     let halt_pc = entry_pc + (block0.len() as u32) * 4;
     let disp = entry_pc.wrapping_sub(halt_pc - 4) & 0xfffc;
     *block0.last_mut().unwrap() = (16u32 << 26) | (16 << 21) | disp;
 
-    let wasm_bytes =
-        compile_region(&vec![(entry_pc, block0.clone(), vec![0])], false).expect("compile FP bench");
+    let wasm_bytes = compile_region(&vec![(entry_pc, block0.clone(), vec![0])], false)
+        .expect("compile FP bench");
     wasmparser::Validator::new()
         .validate_all(&wasm_bytes)
         .expect("FP bench must validate");
@@ -1648,10 +1648,10 @@ fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_inte
     //    `L_TIME_BASE`, and continues executing `addi r11` + `bdnz` for 8 iterations!
     {
         let words: Vec<u32> = vec![
-            0x394a_0001,                     // addi r10, r10, 1
-            a_form(63, 1, 1, 2, 0, 21, 0),   // fadd f1, f1, f2 (exp=54 -> cold env.step!)
-            0x396b_0002,                     // addi r11, r11, 2
-            0x4200_fff4,                     // bdnz 0x1000
+            0x394a_0001,                   // addi r10, r10, 1
+            a_form(63, 1, 1, 2, 0, 21, 0), // fadd f1, f1, f2 (exp=54 -> cold env.step!)
+            0x396b_0002,                   // addi r11, r11, 2
+            0x4200_fff4,                   // bdnz 0x1000
         ];
         let halt_pc = entry_pc + (words.len() as u32) * 4;
         let wasm = compile_region(&vec![(entry_pc, words.clone(), vec![0])], false).unwrap();
@@ -1671,7 +1671,10 @@ fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_inte
         };
 
         let mut ref_mem = PpcSectionMem::new();
-        ref_mem.add_readonly_region(entry_pc, words.iter().flat_map(|w| w.to_be_bytes()).collect());
+        ref_mem.add_readonly_region(
+            entry_pc,
+            words.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
         let mut ref_cpu = make_cpu();
         let budget = words.len() as u64 * 8;
         assert_eq!(
@@ -1692,7 +1695,10 @@ fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_inte
             budget,
         );
         let resp = run_node("run-once", &payload);
-        assert_eq!(resp["stopped"], "0", "cold env.step continuation must not stop");
+        assert_eq!(
+            resp["stopped"], "0",
+            "cold env.step continuation must not stop"
+        );
         assert_eq!(resp["completed"].parse::<u64>().unwrap(), budget);
         // Iter 0: exp 54 + 54 -> 55 (cold env.step = 1); iters 1..7: exp 55..57 + 54 (all exp_b=54 -> cold env.step = 8!).
         assert_eq!(resp["stepCalls"].parse::<u64>().unwrap(), 8);
@@ -1700,21 +1706,25 @@ fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_inte
         actual_state
             .as_bytes_mut()
             .copy_from_slice(&from_hex(&resp["stateHex"]));
-        assert_state_eq(&actual_state, &ref_cpu, "non-faulting cold step continuation");
+        assert_state_eq(
+            &actual_state,
+            &ref_cpu,
+            "non-faulting cold step continuation",
+        );
     }
 
     // 2. Single-precision zero/cancellation & non-exact-single +0.0 across all 4 RN modes.
     {
         let mut words: Vec<u32> = vec![
-            a_form(59, 10, 1, 2, 0, 21, 0),  // fadds f10, +0.0, -0.0
-            a_form(59, 11, 2, 2, 0, 21, 0),  // fadds f11, -0.0, -0.0
-            a_form(59, 12, 1, 3, 0, 21, 0),  // fadds f12, +0.0, pi (double operand!)
-            a_form(59, 13, 3, 2, 0, 20, 0),  // fsubs f13, pi, -0.0
-            a_form(59, 14, 1, 4, 5, 29, 0),  // fmadds f14, +0.0, f5, f4 (prod_zero)
-            a_form(59, 15, 2, 2, 4, 31, 0),  // fnmadds f15, -0.0, f4, -0.0 (both zero + negate)
-            a_form(59, 16, 4, 6, 5, 31, 0),  // fnmadds f16, 2.0, 3.0, -6.0 (exact cancel + negate)
-            a_form(59, 17, 4, 7, 5, 30, 0),  // fnmsubs f17, 2.0, 3.0, +6.0 (exact cancel + negate)
-            0x4200_0000,                     // bdnz
+            a_form(59, 10, 1, 2, 0, 21, 0), // fadds f10, +0.0, -0.0
+            a_form(59, 11, 2, 2, 0, 21, 0), // fadds f11, -0.0, -0.0
+            a_form(59, 12, 1, 3, 0, 21, 0), // fadds f12, +0.0, pi (double operand!)
+            a_form(59, 13, 3, 2, 0, 20, 0), // fsubs f13, pi, -0.0
+            a_form(59, 14, 1, 4, 5, 29, 0), // fmadds f14, +0.0, f5, f4 (prod_zero)
+            a_form(59, 15, 2, 2, 4, 31, 0), // fnmadds f15, -0.0, f4, -0.0 (both zero + negate)
+            a_form(59, 16, 4, 6, 5, 31, 0), // fnmadds f16, 2.0, 3.0, -6.0 (exact cancel + negate)
+            a_form(59, 17, 4, 7, 5, 30, 0), // fnmsubs f17, 2.0, 3.0, +6.0 (exact cancel + negate)
+            0x4200_0000,                    // bdnz
         ];
         let halt_pc = entry_pc + (words.len() as u32) * 4;
         let disp = entry_pc.wrapping_sub(halt_pc - 4) & 0xfffc;
@@ -1776,22 +1786,22 @@ fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_inte
     {
         let mut words: Vec<u32> = vec![
             // Exponent boundaries: 55 + 55 (native), 2044 - 2044 (native), 108 * 108? (108+108-1023 < 108 -> use 1023 * 108 = 108 and 1500 * 1023 = 1500!)
-            a_form(63, 10, 1, 1, 0, 21, 0),  // fadd f10, exp55, exp55
-            a_form(63, 11, 2, 2, 0, 20, 0),  // fsub f11, exp2044, exp2044
-            a_form(63, 12, 3, 0, 4, 25, 0),  // fmul f12, exp108, 1.0 (exp1023 -> prod exp=108)
-            a_form(63, 13, 5, 0, 4, 25, 0),  // fmul f13, exp1500, 1.0 (prod exp=1500)
-            a_form(63, 14, 6, 0, 7, 25, 0),  // fmul f14, -0.0, subnormal -> -0.0 exact
-            a_form(63, 15, 6, 7, 0, 18, 0),  // fdiv f15, -0.0, subnormal -> -0.0 exact
+            a_form(63, 10, 1, 1, 0, 21, 0), // fadd f10, exp55, exp55
+            a_form(63, 11, 2, 2, 0, 20, 0), // fsub f11, exp2044, exp2044
+            a_form(63, 12, 3, 0, 4, 25, 0), // fmul f12, exp108, 1.0 (exp1023 -> prod exp=108)
+            a_form(63, 13, 5, 0, 4, 25, 0), // fmul f13, exp1500, 1.0 (prod exp=1500)
+            a_form(63, 14, 6, 0, 7, 25, 0), // fmul f14, -0.0, subnormal -> -0.0 exact
+            a_form(63, 15, 6, 7, 0, 18, 0), // fdiv f15, -0.0, subnormal -> -0.0 exact
             // fdiv all 4 (±a, ±b) for FR=0 (1/3) and FR=1 (2/3)
-            a_form(63, 16, 4, 8, 0, 18, 0),  // +1 / +3 (FR=0)
-            a_form(63, 17, 9, 8, 0, 18, 0),  // -1 / +3 (FR=0)
-            a_form(63, 18, 4, 19, 0, 18, 0), // +1 / -3 (FR=0)
-            a_form(63, 19, 9, 19, 0, 18, 0), // -1 / -3 (FR=0)
-            a_form(63, 20, 22, 8, 0, 18, 0), // +2 / +3 (FR=1)
-            a_form(63, 21, 23, 8, 0, 18, 0), // -2 / +3 (FR=1)
+            a_form(63, 16, 4, 8, 0, 18, 0),   // +1 / +3 (FR=0)
+            a_form(63, 17, 9, 8, 0, 18, 0),   // -1 / +3 (FR=0)
+            a_form(63, 18, 4, 19, 0, 18, 0),  // +1 / -3 (FR=0)
+            a_form(63, 19, 9, 19, 0, 18, 0),  // -1 / -3 (FR=0)
+            a_form(63, 20, 22, 8, 0, 18, 0),  // +2 / +3 (FR=1)
+            a_form(63, 21, 23, 8, 0, 18, 0),  // -2 / +3 (FR=1)
             a_form(63, 24, 22, 25, 0, 18, 0), // +2 / -3 (FR=1)
             a_form(63, 26, 23, 25, 0, 18, 0), // -2 / -3 (FR=1)
-            0x4200_0000,                     // bdnz
+            0x4200_0000,                      // bdnz
         ];
         let halt_pc = entry_pc + (words.len() as u32) * 4;
         let disp = entry_pc.wrapping_sub(halt_pc - 4) & 0xfffc;
@@ -1818,7 +1828,10 @@ fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_inte
             cpu
         };
         let mut ref_mem = PpcSectionMem::new();
-        ref_mem.add_readonly_region(entry_pc, words.iter().flat_map(|w| w.to_be_bytes()).collect());
+        ref_mem.add_readonly_region(
+            entry_pc,
+            words.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
         let mut ref_cpu = make_cpu();
         let budget = words.len() as u64;
         assert_eq!(
@@ -1872,7 +1885,10 @@ fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_inte
             cpu
         };
         let mut ref_mem = PpcSectionMem::new();
-        ref_mem.add_readonly_region(entry_pc, words.iter().flat_map(|w| w.to_be_bytes()).collect());
+        ref_mem.add_readonly_region(
+            entry_pc,
+            words.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
         let mut ref_cpu = make_cpu();
         let budget = words.len() as u64;
         assert_eq!(

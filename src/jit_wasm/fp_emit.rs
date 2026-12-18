@@ -48,11 +48,7 @@ pub(super) struct FpHelpersNeeded {
 
 impl FpHelpersNeeded {
     pub(super) fn any(self) -> bool {
-        self.single_binary
-            || self.single_mul_add
-            || self.frsp
-            || self.double_binary
-            || self.fctiw
+        self.single_binary || self.single_mul_add || self.frsp || self.double_binary || self.fctiw
     }
 }
 
@@ -184,10 +180,9 @@ pub(super) fn plan_fp_helpers(
 
     if needed.fctiw {
         let ty_fctiw = next_ty;
-        types.ty().function(
-            [ValType::I64, ValType::I32, ValType::I32],
-            [ValType::I64],
-        );
+        types
+            .ty()
+            .function([ValType::I64, ValType::I32, ValType::I32], [ValType::I64]);
         hi.fctiw = Some(next_fn);
         func_type_indices.push(ty_fctiw);
     }
@@ -561,11 +556,7 @@ fn emit_fn_two_sum_single() -> Function {
     const L_S_EXP: u32 = 8; // i32
     const L_DISC: u32 = 9; // i32
 
-    let mut func = Function::new([
-        (5, ValType::F64),
-        (1, ValType::I64),
-        (2, ValType::I32),
-    ]);
+    let mut func = Function::new([(5, ValType::F64), (1, ValType::I64), (2, ValType::I32)]);
     let mut f = func.instructions();
 
     f.local_get(P_A_BITS)
@@ -1387,11 +1378,7 @@ fn emit_fn_double_binary(fn_apply_fprf: u32) -> Function {
     const L_TMPF: u32 = 21;
     const L_PROD: u32 = 22;
 
-    let mut func = Function::new([
-        (2, ValType::I64),
-        (6, ValType::I32),
-        (11, ValType::F64),
-    ]);
+    let mut func = Function::new([(2, ValType::I64), (6, ValType::I32), (11, ValType::F64)]);
     let mut f = func.instructions();
 
     // Default fallback; require RN == 0 (nearest-ties-to-even).
