@@ -11,6 +11,8 @@ use ppc::jit_wasm::{
 };
 use ppc::{PpcAlignmentPolicy, PpcCpu, PpcMemory, PpcRunResult, PpcSectionMem};
 
+type CpuSetup = Box<dyn Fn(&mut PpcCpu)>;
+
 fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -1112,8 +1114,8 @@ fn native_fp_single_double_loads_stores_moves_compares_and_conversions_match_int
         f64::from_bits(0x4330_0000_8000_0000), // PPC int32->f32 bias
         1.0 / 3.0,                             // rounds down
         -2.0 / 3.0,                            // rounds up in magnitude, negative
-        3.141592653589793,
-        -2.718281828459045,
+        std::f64::consts::PI,
+        -std::f64::consts::E,
         2.5,
         -1.25,
     ];
@@ -1389,7 +1391,7 @@ fn fp_fallbacks_msr_unavailable_nan_promotion_and_lmw_stmw_match_interpreter() {
     //    - out-of-range `fctiw`
     //    - non-repackable double in `stfs`
     //    - page-crossing `lmw`
-    let cases: [(&str, u32, Box<dyn Fn(&mut PpcCpu)>); 7] = [
+    let cases: [(&str, u32, CpuSetup); 7] = [
         (
             "msr_fp_disabled_lfs_before_mem",
             d_form(48, 1, 3, 0), // lfs f1, 0(r3) with unmapped r3=0xdead0000 and MSR[FP]=0!
@@ -1920,7 +1922,7 @@ fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_inte
     // 5. Fallback boundaries: `fctiw` RN=0 on `2147483647.5` (rounds to 2^31 -> overflow!),
     //    `fmul` at exp=107, `fdiv` at exp=1501, `stfsu` non-repackable (must NOT update r3!),
     //    and `stfdu` TLB-miss (must NOT update r3!).
-    let fallback_cases: [(&str, u32, &str, Box<dyn Fn(&mut PpcCpu)>); 5] = [
+    let fallback_cases: [(&str, u32, &str, CpuSetup); 5] = [
         (
             "fctiw_rn0_2147483647_5_overflow",
             x_form(63, 3, 0, 1, 14, 0), // fctiw f3, f1
