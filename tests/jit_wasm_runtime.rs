@@ -11,6 +11,8 @@ use ppc::jit_wasm::{
 };
 use ppc::{PpcAlignmentPolicy, PpcCpu, PpcMemory, PpcRunResult, PpcSectionMem};
 
+type CpuSetup = Box<dyn Fn(&mut PpcCpu)>;
+
 fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -213,10 +215,12 @@ fn wasm_regions_match_interpreter_across_isa_and_memory_modes() {
         0x7e00_0026, // mfcr r16
         0x7e0f_f120, // mtcrf 0xff, r16
         0x3a31_0001, // addi r17, r17, 1
-        // Step fallback (fadd f1, f1, f2) followed by inline addi + bdnz!
-        0xfc21_102a, // fadd f1, f1, f2
-        0x3a52_0003, // addi r18, r18, 3
-        0x4200_ff60, // bdnz 0x1000 (pc=0x109c, disp=-0x9c => 0x1000)
+        // Native fadd (f1 = f1 + f2) plus step fallback (`addo r18, r18, r17`)
+        // followed by inline addi + bdnz to verify both native FP and step reload!
+        0xfc21_102a,                      // fadd f1, f1, f2 (native Wasm)
+        x_form(18, 18, 17, 266 | 512, 0), // addo r18, r18, r17 (step fallback)
+        0x3a52_0003,                      // addi r18, r18, 3
+        0x4200_ff60,                      // bdnz 0x1000 (patched below)
     ];
     let b0_pc = 0x1000u32;
     let b1_pc = b0_pc + (block0.len() as u32) * 4;
@@ -1004,4 +1008,998 @@ fn cancelled_compile_releases_slot_and_ignores_late_completion() {
         mgr.complete_compile(retry.id, WasmRegionHandle(2), &mut mem, false),
         WasmInstallOutcome::Installed { .. }
     ));
+}
+
+#[test]
+fn native_fp_single_double_loads_stores_moves_compares_and_conversions_match_interpreter() {
+    // Encoding helpers for PowerPC FP instructions.
+    let d_form = |op: u32, fr: u32, ra: u32, d: i16| -> u32 {
+        (op << 26) | (fr << 21) | (ra << 16) | (d as u16 as u32)
+    };
+    let x_form = |op: u32, rd: u32, ra: u32, rb: u32, xo: u32, rc: u32| -> u32 {
+        (op << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | rc
+    };
+    let a_form = |op: u32, frt: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: u32| -> u32 {
+        (op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1) | rc
+    };
+
+    // Exercises ALL 16 FP load/store forms, ALL 4 moves (including rc=1),
+    // fcmpu/fcmpo, ALL single binary & FMA ops + frsp, ALL double binary ops
+    // (including rounding both up & down, negative dividends, cancellation, ±0.0),
+    // and fctiw/fctiwz across all 4 FPSCR rounding modes!
+    let mut block0: Vec<u32> = vec![
+        // Single & double loads: D, X, U, UX
+        d_form(48, 1, 3, 0),         // lfs f1, 0(r3)
+        d_form(49, 2, 3, 4),         // lfsu f2, 4(r3)
+        x_form(31, 3, 3, 5, 535, 0), // lfsx f3, r3, r5
+        x_form(31, 4, 3, 5, 567, 0), // lfsux f4, r3, r5
+        d_form(50, 5, 6, 0),         // lfd f5, 0(r6)
+        d_form(51, 6, 6, 8),         // lfdu f6, 8(r6)
+        x_form(31, 7, 6, 7, 599, 0), // lfdx f7, r6, r7 (r6 + 8)
+        x_form(31, 8, 6, 9, 631, 0), // lfdux f8, r6, r9 (r6 += 16 -> distinct from f7!)
+        // FP moves (with and without Rc -> CR1)
+        x_form(63, 9, 0, 1, 72, 0),    // fmr f9, f1
+        x_form(63, 10, 0, 2, 40, 1),   // fneg. f10, f2
+        x_form(63, 11, 0, 10, 264, 0), // fabs f11, f10
+        x_form(63, 12, 0, 11, 136, 1), // fnabs. f12, f11
+        // Single-precision binary ops: fadds, fsubs, fmuls, fdivs
+        a_form(59, 13, 1, 2, 0, 21, 0),  // fadds f13, f1, f2
+        a_form(59, 14, 1, 3, 0, 20, 1),  // fsubs. f14, f1, f3
+        a_form(59, 15, 2, 0, 3, 25, 0),  // fmuls f15, f2, f3
+        a_form(59, 16, 13, 4, 0, 18, 0), // fdivs f16, f13, f4
+        // PowerPC int32 -> f32 `fsubs` idiom (double operands -> single result)
+        a_form(59, 17, 5, 6, 0, 20, 0), // fsubs f17, f5, f6
+        // Single-precision FMA ops: fmadds, fmsubs, fnmadds, fnmsubs
+        a_form(59, 18, 1, 2, 3, 29, 0), // fmadds f18, f1, f3, f2
+        a_form(59, 19, 2, 4, 1, 28, 1), // fmsubs. f19, f2, f1, f4
+        a_form(59, 20, 3, 1, 2, 31, 0), // fnmadds f20, f3, f2, f1
+        a_form(59, 21, 4, 3, 2, 30, 0), // fnmsubs f21, f4, f2, f3
+        // frsp on double-precision value
+        x_form(63, 22, 0, 7, 12, 0), // frsp f22, f7
+        // Double-precision binary ops: fadd, fsub, fmul, fdiv (incl. exact & inexact)
+        a_form(63, 23, 5, 7, 0, 21, 0),  // fadd f23, f5, f7
+        a_form(63, 24, 7, 8, 0, 20, 1),  // fsub. f24, f7, f8
+        a_form(63, 25, 7, 0, 8, 25, 0),  // fmul f25, f7, f8
+        a_form(63, 26, 24, 8, 0, 18, 0), // fdiv f26, f24, f8
+        // Exact cancellation to zero (fsub f27, f23, f23) + zero operand ops (0 / x, 0 * x, 0 + x)
+        a_form(63, 27, 23, 23, 0, 20, 0), // fsub f27, f23, f23 -> +0.0
+        a_form(63, 30, 27, 8, 0, 18, 0),  // fdiv f30, f27, f8  -> ±0.0
+        a_form(63, 31, 27, 8, 0, 21, 0),  // fadd f31, f27, f8  -> f8
+        a_form(63, 0, 27, 0, 8, 25, 0),   // fmul f0, f27, f8   -> ±0.0
+        // Comparisons: fcmpu & fcmpo (LT, GT, EQ)
+        x_form(63, 2 << 2, 13, 14, 0, 0),  // fcmpu cr2, f13, f14
+        x_form(63, 3 << 2, 23, 25, 32, 0), // fcmpo cr3, f23, f25
+        x_form(63, 4 << 2, 27, 27, 0, 0),  // fcmpu cr4, f27, f27 (0 == 0)
+        // Conversions: fctiwz & fctiw
+        x_form(63, 28, 0, 25, 15, 0), // fctiwz f28, f25
+        x_form(63, 29, 0, 26, 14, 1), // fctiw. f29, f26
+        // Single & double stores: D, X, U, UX
+        d_form(52, 18, 4, 0),         // stfs f18, 0(r4)
+        d_form(53, 19, 4, 4),         // stfsu f19, 4(r4)
+        x_form(31, 20, 4, 5, 663, 0), // stfsx f20, r4, r5
+        x_form(31, 21, 4, 5, 695, 0), // stfsux f21, r4, r5
+        d_form(54, 23, 8, 0),         // stfd f23, 0(r8)
+        d_form(55, 25, 8, 8),         // stfdu f25, 8(r8)
+        x_form(31, 26, 8, 7, 727, 0), // stfdx f26, r8, r7
+        x_form(31, 29, 8, 7, 759, 0), // stfdux f29, r8, r7
+        0x4200_0000,                  // bdnz (patched below)
+    ];
+
+    let entry_pc = 0x1000u32;
+    let halt_pc = entry_pc + (block0.len() as u32) * 4;
+    let disp = entry_pc.wrapping_sub(halt_pc - 4) & 0xfffc;
+    *block0.last_mut().unwrap() = (16u32 << 26) | (16 << 21) | disp;
+
+    let spec = vec![(entry_pc, block0.clone(), vec![0])];
+    let wasm_bytes = compile_region(&spec, false).expect("compile FP region");
+    wasmparser::Validator::new()
+        .validate_all(&wasm_bytes)
+        .expect("FP region must validate");
+
+    // 16 KiB guest RAM at 0x10000:
+    //   0x10000..0x11000: single-precision inputs
+    //   0x11000..0x12000: double-precision inputs (including int32->f32 bias & 1/3, -2/3)
+    //   0x12000..0x13000: single-precision outputs
+    //   0x13000..0x14000: double-precision outputs
+    let guest_base = 0x10000u32;
+    let mut guest_init = vec![0u8; 16384];
+    let f32_samples: [f32; 8] = [1.5, -2.25, 0.33333334, 7.125, -0.0, 0.0, 42.75, -13.625];
+    for i in 0..64usize {
+        let v = f32_samples[i % f32_samples.len()] + (i as f32) * 0.125;
+        let off = i * 4;
+        guest_init[off..off + 4].copy_from_slice(&v.to_bits().to_be_bytes());
+    }
+    let f64_samples: [f64; 8] = [
+        f64::from_bits(0x4330_0000_8000_0123), // PPC int32->f32 bias + 0x123
+        f64::from_bits(0x4330_0000_8000_0000), // PPC int32->f32 bias
+        1.0 / 3.0,                             // rounds down
+        -2.0 / 3.0,                            // rounds up in magnitude, negative
+        std::f64::consts::PI,
+        -std::f64::consts::E,
+        2.5,
+        -1.25,
+    ];
+    for i in 0..64usize {
+        let v = if i < 8 {
+            f64_samples[i]
+        } else {
+            f64_samples[2 + (i % 6)] * (1.0 + (i as f64) * 0.01)
+        };
+        let off = 0x1000 + i * 8;
+        guest_init[off..off + 8].copy_from_slice(&v.to_bits().to_be_bytes());
+    }
+
+    // Test RN=0 across the FX 0->1, already-set-XX, and XE-enabled FEX subtleties
+    // (all 4 FPSCR rounding modes are tested in the `sp_block` loop below).
+    //   - (0x0000_0000): RN=0, XX=0, FX=0 -> first inexact sets XX=1 AND FX=1
+    //   - (0x0200_0000): RN=0, XX=1, FX=0 -> inexact keeps FX=0!
+    //   - (0x0000_0008): RN=0, XE=1, XX=0 -> inexact sets XX=1, FX=1, AND FEX=1!
+    for (label, init_fpscr, expect_zero_steps) in [
+        ("rn0_clean", 0x0000_0000u32, true),
+        ("rn0_xx_already_set_fx_clear", 0x0200_0000u32, true),
+        ("rn0_xe_enabled", 0x0000_0008u32, true),
+    ] {
+        let make_cpu = || {
+            let mut cpu = PpcCpu::new();
+            cpu.pc = entry_pc;
+            cpu.gpr[3] = guest_base; // f32 src
+            cpu.gpr[4] = guest_base + 0x2000; // f32 dst
+            cpu.gpr[5] = 4;
+            cpu.gpr[6] = guest_base + 0x1000; // f64 src
+            cpu.gpr[7] = 8;
+            cpu.gpr[8] = guest_base + 0x3000; // f64 dst
+            cpu.gpr[9] = 16;
+            cpu.ctr = 8;
+            cpu.fpscr = init_fpscr;
+            cpu.cr = 0x1234_5678;
+            cpu.set_time_base(500);
+            cpu
+        };
+
+        let mut ref_mem = PpcSectionMem::new();
+        ref_mem.add_readonly_region(
+            entry_pc,
+            block0.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
+        ref_mem.add_region(guest_base, guest_init.clone());
+        let mut ref_cpu = make_cpu();
+        let budget = block0.len() as u64 * 8;
+        let res = ref_cpu.run(&mut ref_mem, budget + 1, halt_pc);
+        assert_eq!(
+            res,
+            PpcRunResult::Halted {
+                pc: halt_pc,
+                cycles: budget
+            }
+        );
+        let mut ref_guest = vec![0u8; guest_init.len()];
+        for (i, b) in ref_guest.iter_mut().enumerate() {
+            *b = ref_mem.read_u8(guest_base + i as u32).unwrap();
+        }
+
+        let init_state = WasmCpuState::from_cpu(&make_cpu());
+        let payload = format!(
+            "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":{},\"emulateData\":false,\"tlbMode\":\"prewarm\"}}",
+            to_hex(&wasm_bytes),
+            to_hex(init_state.as_bytes()),
+            to_hex(&guest_init),
+            guest_base,
+            budget,
+        );
+        let resp = run_node("run-once", &payload);
+        assert_eq!(resp["stopped"], "0", "{label}");
+        assert_eq!(resp["completed"].parse::<u64>().unwrap(), budget, "{label}");
+        if expect_zero_steps {
+            assert_eq!(
+                resp["stepCalls"].parse::<u64>().unwrap(),
+                0,
+                "{label}: all FP ops must execute natively without env.step"
+            );
+            assert_eq!(
+                resp["helperCalls"].parse::<u64>().unwrap(),
+                0,
+                "{label}: prewarmed direct TLB must absorb all FP loads/stores"
+            );
+        }
+        let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+        actual_state
+            .as_bytes_mut()
+            .copy_from_slice(&from_hex(&resp["stateHex"]));
+        assert_state_eq(&actual_state, &ref_cpu, label);
+        assert_eq!(
+            from_hex(&resp["guestHex"]),
+            ref_guest,
+            "{label}: guest RAM mismatch"
+        );
+    }
+
+    // Separately verify single-precision + frsp + fctiw across ALL 4 FPSCR rounding modes
+    // (0=RN, 1=RZ, 2=RP, 3=RM) with zero `env.step` calls!
+    let mut sp_block: Vec<u32> = vec![
+        a_form(59, 10, 1, 2, 0, 21, 0), // fadds f10, f1, f2
+        a_form(59, 11, 1, 2, 0, 20, 0), // fsubs f11, f1, f2
+        a_form(59, 12, 1, 0, 2, 25, 0), // fmuls f12, f1, f2
+        a_form(59, 13, 1, 2, 0, 18, 0), // fdivs f13, f1, f2
+        a_form(59, 14, 1, 3, 2, 29, 0), // fmadds f14, f1, f2, f3
+        a_form(59, 15, 1, 3, 2, 28, 0), // fmsubs f15, f1, f2, f3
+        a_form(59, 16, 1, 3, 2, 31, 0), // fnmadds f16, f1, f2, f3
+        a_form(59, 17, 1, 3, 2, 30, 0), // fnmsubs f17, f1, f2, f3
+        a_form(59, 18, 1, 1, 0, 20, 0), // fsubs f18, f1, f1 (exact zero -> mode-dependent sign!)
+        x_form(63, 19, 0, 4, 12, 0),    // frsp f19, f4
+        x_form(63, 20, 0, 5, 14, 0),    // fctiw f20, f5 (uses FPSCR[RN]!)
+        x_form(63, 21, 0, 5, 15, 0),    // fctiwz f21, f5 (always toward zero!)
+        0x4200_0000,                    // bdnz
+    ];
+    let sp_halt = entry_pc + (sp_block.len() as u32) * 4;
+    let sp_disp = entry_pc.wrapping_sub(sp_halt - 4) & 0xfffc;
+    *sp_block.last_mut().unwrap() = (16u32 << 26) | (16 << 21) | sp_disp;
+    let sp_wasm = compile_region(&vec![(entry_pc, sp_block.clone(), vec![0])], false).unwrap();
+
+    for rn in 0..4u32 {
+        let make_cpu = || {
+            let mut cpu = PpcCpu::new();
+            cpu.pc = entry_pc;
+            cpu.ctr = 1;
+            cpu.fpscr = rn;
+            cpu.fpr[1] = (1.3f32 as f64).to_bits();
+            cpu.fpr[2] = (-2.7f32 as f64).to_bits();
+            cpu.fpr[3] = (0.1f32 as f64).to_bits();
+            cpu.fpr[4] = std::f64::consts::PI.to_bits();
+            cpu.fpr[5] = (-12.5f64).to_bits();
+            cpu
+        };
+        let mut ref_mem = PpcSectionMem::new();
+        ref_mem.add_readonly_region(
+            entry_pc,
+            sp_block.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
+        let mut ref_cpu = make_cpu();
+        let budget = sp_block.len() as u64;
+        assert_eq!(
+            ref_cpu.run(&mut ref_mem, budget + 1, sp_halt),
+            PpcRunResult::Halted {
+                pc: sp_halt,
+                cycles: budget
+            }
+        );
+
+        let init_state = WasmCpuState::from_cpu(&make_cpu());
+        let payload = format!(
+            "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":{},\"emulateData\":false,\"tlbMode\":\"off\"}}",
+            to_hex(&sp_wasm),
+            to_hex(init_state.as_bytes()),
+            to_hex(&vec![0u8; 4096]),
+            guest_base,
+            budget,
+        );
+        let resp = run_node("run-once", &payload);
+        assert_eq!(resp["stopped"], "0", "rn={rn}");
+        assert_eq!(resp["stepCalls"], "0", "rn={rn}");
+        let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+        actual_state
+            .as_bytes_mut()
+            .copy_from_slice(&from_hex(&resp["stateHex"]));
+        assert_state_eq(&actual_state, &ref_cpu, &format!("single+fctiw rn={rn}"));
+    }
+}
+
+#[test]
+fn fp_fallbacks_msr_unavailable_nan_promotion_and_lmw_stmw_match_interpreter() {
+    let d_form = |op: u32, rd: u32, ra: u32, d: i16| -> u32 {
+        (op << 26) | (rd << 21) | (ra << 16) | (d as u16 as u32)
+    };
+    let x_form = |op: u32, rd: u32, ra: u32, rb: u32, xo: u32, rc: u32| -> u32 {
+        (op << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | rc
+    };
+    let a_form = |op: u32, frt: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: u32| -> u32 {
+        (op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1) | rc
+    };
+
+    let entry_pc = 0x1000u32;
+    let guest_base = 0x10000u32;
+
+    // 1. `lfs` NaN sign + payload preservation (both quiet and signaling NaN) +
+    //    `lmw` / `stmw` single-page direct-TLB fast path (`stepCalls == 0`).
+    let mut block_nan_lmw: Vec<u32> = vec![
+        d_form(48, 1, 3, 0),  // lfs f1, 0(r3)  (negative sNaN payload)
+        d_form(48, 2, 3, 4),  // lfs f2, 4(r3)  (positive qNaN payload)
+        d_form(48, 3, 3, 8),  // lfs f3, 8(r3)  (-Inf)
+        d_form(48, 4, 3, 12), // lfs f4, 12(r3) (single subnormal)
+        d_form(47, 28, 4, 0), // stmw r28, 0(r4)
+        d_form(46, 28, 5, 0), // lmw r28, 0(r5)
+        0x4200_0000,          // bdnz
+    ];
+    let halt_1 = entry_pc + (block_nan_lmw.len() as u32) * 4;
+    let disp_1 = entry_pc.wrapping_sub(halt_1 - 4) & 0xfffc;
+    *block_nan_lmw.last_mut().unwrap() = (16u32 << 26) | (16 << 21) | disp_1;
+    let wasm_1 = compile_region(&vec![(entry_pc, block_nan_lmw.clone(), vec![0])], false).unwrap();
+
+    let mut guest = vec![0u8; 8192];
+    let nan_words: [u32; 4] = [
+        0xff80_1234, // negative sNaN with payload 0x1234
+        0x7fc5_6789, // positive qNaN with payload 0x56789
+        0xff80_0000, // -Inf
+        0x0000_0001, // smallest positive subnormal f32
+    ];
+    for (i, w) in nan_words.iter().enumerate() {
+        guest[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    for i in 0..4usize {
+        let off = 0x100 + i * 4;
+        guest[off..off + 4].copy_from_slice(&(0x1122_3300u32 + i as u32).to_be_bytes());
+    }
+
+    let make_cpu_1 = || {
+        let mut cpu = PpcCpu::new();
+        cpu.pc = entry_pc;
+        cpu.ctr = 1;
+        cpu.gpr[3] = guest_base;
+        cpu.gpr[4] = guest_base + 0x200;
+        cpu.gpr[5] = guest_base + 0x100;
+        cpu.gpr[28] = 0xaaaa_0001;
+        cpu.gpr[29] = 0xbbbb_0002;
+        cpu.gpr[30] = 0xcccc_0003;
+        cpu.gpr[31] = 0xdddd_0004;
+        cpu
+    };
+    let mut ref_mem = PpcSectionMem::new();
+    ref_mem.add_readonly_region(
+        entry_pc,
+        block_nan_lmw.iter().flat_map(|w| w.to_be_bytes()).collect(),
+    );
+    ref_mem.add_region(guest_base, guest.clone());
+    let mut ref_cpu = make_cpu_1();
+    let budget_1 = block_nan_lmw.len() as u64;
+    assert_eq!(
+        ref_cpu.run(&mut ref_mem, budget_1 + 1, halt_1),
+        PpcRunResult::Halted {
+            pc: halt_1,
+            cycles: budget_1
+        }
+    );
+    let mut ref_guest = vec![0u8; guest.len()];
+    for (i, b) in ref_guest.iter_mut().enumerate() {
+        *b = ref_mem.read_u8(guest_base + i as u32).unwrap();
+    }
+
+    let init_state = WasmCpuState::from_cpu(&make_cpu_1());
+    let payload = format!(
+        "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":{},\"emulateData\":false,\"tlbMode\":\"prewarm\"}}",
+        to_hex(&wasm_1),
+        to_hex(init_state.as_bytes()),
+        to_hex(&guest),
+        guest_base,
+        budget_1,
+    );
+    let resp = run_node("run-once", &payload);
+    assert_eq!(resp["stopped"], "0");
+    assert_eq!(resp["stepCalls"], "0");
+    assert_eq!(resp["helperCalls"], "0");
+    let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+    actual_state
+        .as_bytes_mut()
+        .copy_from_slice(&from_hex(&resp["stateHex"]));
+    assert_state_eq(&actual_state, &ref_cpu, "lfs NaN + lmw/stmw fast path");
+    assert_eq!(from_hex(&resp["guestHex"]), ref_guest);
+
+    // 2. Verify every cold-fallback guard preserves exact pre-instruction state
+    //    and reaches `env.step` without mutating any state beforehand:
+    //    - MSR[FP] == 0 on `lfs` (must trap BEFORE memory access: helperCalls == 0!)
+    //    - unaligned `lfd` (ea & 7 == 4) under Trap policy
+    //    - NaN operand in `fcmpo`
+    //    - divide-by-zero in `fdiv`
+    //    - out-of-range `fctiw`
+    //    - non-repackable double in `stfs`
+    //    - page-crossing `lmw`
+    let cases: [(&str, u32, CpuSetup); 7] = [
+        (
+            "msr_fp_disabled_lfs_before_mem",
+            d_form(48, 1, 3, 0), // lfs f1, 0(r3) with unmapped r3=0xdead0000 and MSR[FP]=0!
+            Box::new(|cpu| {
+                cpu.msr = 0;
+                cpu.gpr[3] = 0xdead_0000;
+            }),
+        ),
+        (
+            "unaligned_lfd_trap",
+            d_form(50, 1, 3, 0), // lfd f1, 0(r3) with r3 = guest_base + 4 (mod 8 == 4)
+            Box::new(|cpu| {
+                cpu.gpr[3] = 0x10004;
+            }),
+        ),
+        (
+            "nan_fcmpo",
+            x_form(63, 0, 1, 2, 32, 0), // fcmpo cr0, f1, f2
+            Box::new(|cpu| {
+                cpu.fpr[1] = 0x7ff8_0000_0000_0001;
+                cpu.fpr[2] = 1.0f64.to_bits();
+            }),
+        ),
+        (
+            "fdiv_by_zero",
+            a_form(63, 3, 1, 2, 0, 18, 0), // fdiv f3, f1, f2
+            Box::new(|cpu| {
+                cpu.fpr[1] = 1.0f64.to_bits();
+                cpu.fpr[2] = 0.0f64.to_bits();
+            }),
+        ),
+        (
+            "fctiw_overflow",
+            x_form(63, 3, 0, 1, 14, 0), // fctiw f3, f1
+            Box::new(|cpu| {
+                cpu.fpr[1] = 1e20f64.to_bits();
+            }),
+        ),
+        (
+            "stfs_non_repackable",
+            d_form(52, 1, 3, 0), // stfs f1, 0(r3)
+            Box::new(|cpu| {
+                cpu.gpr[3] = 0x10000;
+                cpu.fpr[1] = std::f64::consts::PI.to_bits(); // low 29 bits nonzero
+            }),
+        ),
+        (
+            "page_crossing_lmw",
+            d_form(46, 30, 3, 0), // lmw r30, 0(r3) (8 bytes at 0x10ffc crosses 0x11000!)
+            Box::new(|cpu| {
+                cpu.gpr[3] = 0x10ffc;
+            }),
+        ),
+    ];
+
+    for (name, instr_word, setup) in cases {
+        // 3-insn self-loop: addi r10, r10, 1; <test instr>; bdnz 0x1000
+        let words = vec![0x394a_0001u32, instr_word, 0x4200_fff8];
+        let wasm = compile_region(&vec![(entry_pc, words, vec![0])], false).unwrap();
+        let mut cpu = PpcCpu::new();
+        cpu.pc = entry_pc;
+        cpu.ctr = 4;
+        cpu.gpr[10] = 7;
+        cpu.set_time_base(100);
+        setup(&mut cpu);
+
+        // Expected pre-fallback state after executing only instruction 0 (`addi r10, r10, 1`).
+        let mut expected_pre = cpu.clone();
+        expected_pre.gpr[10] = 8;
+        expected_pre.pc = entry_pc + 4;
+        expected_pre.set_time_base(101);
+
+        let init_state = WasmCpuState::from_cpu(&cpu);
+        let payload = format!(
+            "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":100,\"emulateData\":false,\"tlbMode\":\"prewarm\"}}",
+            to_hex(&wasm),
+            to_hex(init_state.as_bytes()),
+            to_hex(&guest),
+            guest_base,
+        );
+        let resp = run_node("run-once", &payload);
+        assert_eq!(resp["stopped"], "1", "{name}: must exit on cold env.step");
+        assert_eq!(resp["completed"], "1", "{name}: exact prefix count");
+        assert_eq!(resp["stepCalls"], "1", "{name}: must invoke env.step once");
+        assert_eq!(
+            resp["helperCalls"], "0",
+            "{name}: must not touch memory helpers before fallback"
+        );
+        let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+        actual_state
+            .as_bytes_mut()
+            .copy_from_slice(&from_hex(&resp["stateHex"]));
+        assert_state_eq(&actual_state, &expected_pre, name);
+    }
+}
+
+#[test]
+fn fp_vertex_transform_v8_benchmark_matches_interpreter_sha256() {
+    // Realistic 3D vertex transform + dot-product loop (4095 vertices/frame):
+    //   lfsu f1, 4(r3); fmadds f2, f1, f10, f11; fmuls f3, f2, f12;
+    //   fadds f4, f4, f3; fcmpu cr0, f3, f13; fctiwz f5, f3; stfsu f3, 4(r4); bdnz
+    let d_form = |op: u32, fr: u32, ra: u32, d: i16| -> u32 {
+        (op << 26) | (fr << 21) | (ra << 16) | (d as u16 as u32)
+    };
+    let x_form = |op: u32, rd: u32, ra: u32, rb: u32, xo: u32, rc: u32| -> u32 {
+        (op << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | rc
+    };
+    let a_form = |op: u32, frt: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: u32| -> u32 {
+        (op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1) | rc
+    };
+
+    let mut block0: Vec<u32> = vec![
+        d_form(49, 1, 3, 4),             // lfsu f1, 4(r3)
+        a_form(59, 2, 1, 11, 10, 29, 0), // fmadds f2, f1, f10, f11
+        a_form(59, 3, 2, 0, 12, 25, 0),  // fmuls f3, f2, f12
+        a_form(59, 4, 4, 3, 0, 21, 0),   // fadds f4, f4, f3
+        x_form(63, 0, 3, 13, 0, 0),      // fcmpu cr0, f3, f13
+        x_form(63, 5, 0, 3, 15, 0),      // fctiwz f5, f3
+        d_form(53, 3, 4, 4),             // stfsu f3, 4(r4)
+        0x4200_0000,                     // bdnz
+    ];
+    let entry_pc = 0x1000u32;
+    let halt_pc = entry_pc + (block0.len() as u32) * 4;
+    let disp = entry_pc.wrapping_sub(halt_pc - 4) & 0xfffc;
+    *block0.last_mut().unwrap() = (16u32 << 26) | (16 << 21) | disp;
+
+    let wasm_bytes = compile_region(&vec![(entry_pc, block0.clone(), vec![0])], false)
+        .expect("compile FP bench");
+    wasmparser::Validator::new()
+        .validate_all(&wasm_bytes)
+        .expect("FP bench must validate");
+
+    let guest_base = 0x20000u32;
+    let src_base = guest_base;
+    let dst_base = guest_base + 0x4000;
+    let iterations = 4095u32;
+    let frames = 20usize;
+    let insns_per_frame = u64::from(iterations) * block0.len() as u64;
+
+    let mut guest_init = vec![0u8; 32768];
+    for i in 0..4096usize {
+        let val: f32 = ((i as f32) * 0.00390625) - 8.0;
+        guest_init[i * 4..i * 4 + 4].copy_from_slice(&val.to_bits().to_be_bytes());
+    }
+
+    let mut ref_mem = PpcSectionMem::new();
+    ref_mem.add_readonly_region(
+        entry_pc,
+        block0.iter().flat_map(|w| w.to_be_bytes()).collect(),
+    );
+    ref_mem.add_region(guest_base, guest_init.clone());
+
+    let mut ref_cpu = PpcCpu::new();
+    ref_cpu.fpr[4] = (1.0f32 as f64).to_bits();
+    ref_cpu.fpr[10] = (0.75f32 as f64).to_bits();
+    ref_cpu.fpr[11] = (1.25f32 as f64).to_bits();
+    ref_cpu.fpr[12] = (0.5f32 as f64).to_bits();
+    ref_cpu.fpr[13] = (0.25f32 as f64).to_bits();
+    ref_cpu.set_time_base(0);
+    let init_state = WasmCpuState::from_cpu(&ref_cpu);
+
+    let mut ref_hashes = Vec::with_capacity(frames);
+    let mut ref_frame_ms = Vec::with_capacity(frames);
+    for f in 0..frames {
+        ref_cpu.pc = entry_pc;
+        ref_cpu.gpr[3] = src_base;
+        ref_cpu.gpr[4] = dst_base;
+        ref_cpu.gpr[5] = f as u32;
+        ref_cpu.ctr = iterations;
+        let t0 = std::time::Instant::now();
+        let res = ref_cpu.run(&mut ref_mem, insns_per_frame + 1, halt_pc);
+        ref_frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(
+            res,
+            PpcRunResult::Halted {
+                pc: halt_pc,
+                cycles: insns_per_frame
+            }
+        );
+        let mut guest_now = vec![0u8; guest_init.len()];
+        for (i, b) in guest_now.iter_mut().enumerate() {
+            *b = ref_mem.read_u8(guest_base + i as u32).unwrap();
+        }
+        let state_now = WasmCpuState::from_cpu(&ref_cpu);
+        ref_hashes.push(sha256_hex(&[&guest_now, state_now.as_bytes()]));
+    }
+
+    let payload = format!(
+        "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"entryPc\":{},\"srcBase\":{},\"dstBase\":{},\"frameSeed\":0,\"iterations\":{},\"frames\":{},\"budgetPerFrame\":{},\"emulateData\":false,\"tlbMode\":\"auto\"}}",
+        to_hex(&wasm_bytes),
+        to_hex(init_state.as_bytes()),
+        to_hex(&guest_init),
+        guest_base,
+        entry_pc,
+        src_base,
+        dst_base,
+        iterations,
+        frames,
+        insns_per_frame,
+    );
+    let resp = run_node("bench-frames", &payload);
+    let wasm_hashes: Vec<&str> = resp["frameHashes"].split(',').collect();
+    assert_eq!(wasm_hashes.len(), frames);
+    for f in 0..frames {
+        assert_eq!(
+            wasm_hashes[f], ref_hashes[f],
+            "FP frame {f} replay SHA-256 hash mismatch"
+        );
+    }
+    assert_eq!(resp["helperCalls"].parse::<u64>().unwrap(), 8);
+
+    let compile_ms: f64 = resp["compileMs"].parse().unwrap();
+    let wasm_times: Vec<f64> = resp["frameTimesMs"]
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let warm_median_ms = {
+        let mut warm = wasm_times[1..].to_vec();
+        warm.sort_by(|a, b| a.total_cmp(b));
+        warm[warm.len() / 2]
+    };
+    let ref_median_ms = {
+        let mut sorted = ref_frame_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        sorted[sorted.len() / 2]
+    };
+    eprintln!(
+        "jit-wasm FP V8 benchmark ({frames} frames x {insns_per_frame} PPC FP insns, {} B wasm): interp_median={ref_median_ms:.3}ms compile={compile_ms:.3}ms f0={:.3}ms warm_median={warm_median_ms:.3}ms last={:.3}ms speedup={:.1}x helpers={}",
+        wasm_bytes.len(),
+        wasm_times[0],
+        wasm_times[frames - 1],
+        ref_median_ms / warm_median_ms.max(1e-6),
+        resp["helperCalls"]
+    );
+}
+
+#[test]
+fn cold_step_fallback_non_faulting_continuation_and_fp_boundary_cases_match_interpreter() {
+    let d_form = |op: u32, rd: u32, ra: u32, d: i16| -> u32 {
+        (op << 26) | (rd << 21) | (ra << 16) | (d as u16 as u32)
+    };
+    let x_form = |op: u32, rd: u32, ra: u32, rb: u32, xo: u32, rc: u32| -> u32 {
+        (op << 26) | (rd << 21) | (ra << 16) | (rb << 11) | (xo << 1) | rc
+    };
+    let a_form = |op: u32, frt: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: u32| -> u32 {
+        (op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1) | rc
+    };
+
+    let entry_pc = 0x1000u32;
+    let guest_base = 0x10000u32;
+    let guest = vec![0u8; 8192];
+
+    // 1. Non-faulting `emit_cold_step_fallback` continuation:
+    //    `fadd f1, f1, f2` with biased exponent 54 (< 55 guard!) falls back to
+    //    `env.step`, which succeeds (`return 0n`), reloads cached regs, adjusts
+    //    `L_TIME_BASE`, and continues executing `addi r11` + `bdnz` for 8 iterations!
+    {
+        let words: Vec<u32> = vec![
+            0x394a_0001,                   // addi r10, r10, 1
+            a_form(63, 1, 1, 2, 0, 21, 0), // fadd f1, f1, f2 (exp=54 -> cold env.step!)
+            0x396b_0002,                   // addi r11, r11, 2
+            0x4200_fff4,                   // bdnz 0x1000
+        ];
+        let halt_pc = entry_pc + (words.len() as u32) * 4;
+        let wasm = compile_region(&vec![(entry_pc, words.clone(), vec![0])], false).unwrap();
+
+        let make_cpu = || {
+            let mut cpu = PpcCpu::new();
+            cpu.pc = entry_pc;
+            cpu.ctr = 8;
+            cpu.gpr[10] = 100;
+            cpu.gpr[11] = 200;
+            // Exact powers of two at biased exponent 54: 2^(54-1023) + 2^(54-1023)
+            // stays exact (no inexact bit) and exercises cold `env.step` continuation.
+            cpu.fpr[1] = 54u64 << 52;
+            cpu.fpr[2] = 54u64 << 52;
+            cpu.set_time_base(777);
+            cpu
+        };
+
+        let mut ref_mem = PpcSectionMem::new();
+        ref_mem.add_readonly_region(
+            entry_pc,
+            words.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
+        let mut ref_cpu = make_cpu();
+        let budget = words.len() as u64 * 8;
+        assert_eq!(
+            ref_cpu.run(&mut ref_mem, budget + 1, halt_pc),
+            PpcRunResult::Halted {
+                pc: halt_pc,
+                cycles: budget
+            }
+        );
+
+        let init_state = WasmCpuState::from_cpu(&make_cpu());
+        let payload = format!(
+            "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":{},\"emulateData\":false,\"tlbMode\":\"off\"}}",
+            to_hex(&wasm),
+            to_hex(init_state.as_bytes()),
+            to_hex(&guest),
+            guest_base,
+            budget,
+        );
+        let resp = run_node("run-once", &payload);
+        assert_eq!(
+            resp["stopped"], "0",
+            "cold env.step continuation must not stop"
+        );
+        assert_eq!(resp["completed"].parse::<u64>().unwrap(), budget);
+        // Iter 0: exp 54 + 54 -> 55 (cold env.step = 1); iters 1..7: exp 55..57 + 54 (all exp_b=54 -> cold env.step = 8!).
+        assert_eq!(resp["stepCalls"].parse::<u64>().unwrap(), 8);
+        let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+        actual_state
+            .as_bytes_mut()
+            .copy_from_slice(&from_hex(&resp["stateHex"]));
+        assert_state_eq(
+            &actual_state,
+            &ref_cpu,
+            "non-faulting cold step continuation",
+        );
+    }
+
+    // 2. Single-precision zero/cancellation & non-exact-single +0.0 across all 4 RN modes.
+    {
+        let mut words: Vec<u32> = vec![
+            a_form(59, 10, 1, 2, 0, 21, 0), // fadds f10, +0.0, -0.0
+            a_form(59, 11, 2, 2, 0, 21, 0), // fadds f11, -0.0, -0.0
+            a_form(59, 12, 1, 3, 0, 21, 0), // fadds f12, +0.0, pi (double operand!)
+            a_form(59, 13, 3, 2, 0, 20, 0), // fsubs f13, pi, -0.0
+            a_form(59, 14, 1, 4, 5, 29, 0), // fmadds f14, +0.0, f5, f4 (prod_zero)
+            a_form(59, 15, 2, 2, 4, 31, 0), // fnmadds f15, -0.0, f4, -0.0 (both zero + negate)
+            a_form(59, 16, 4, 6, 5, 31, 0), // fnmadds f16, 2.0, 3.0, -6.0 (exact cancel + negate)
+            a_form(59, 17, 4, 7, 5, 30, 0), // fnmsubs f17, 2.0, 3.0, +6.0 (exact cancel + negate)
+            0x4200_0000,                    // bdnz
+        ];
+        let halt_pc = entry_pc + (words.len() as u32) * 4;
+        let disp = entry_pc.wrapping_sub(halt_pc - 4) & 0xfffc;
+        *words.last_mut().unwrap() = (16u32 << 26) | (16 << 21) | disp;
+        let wasm = compile_region(&vec![(entry_pc, words.clone(), vec![0])], false).unwrap();
+
+        for rn in 0..4u32 {
+            let make_cpu = || {
+                let mut cpu = PpcCpu::new();
+                cpu.pc = entry_pc;
+                cpu.ctr = 1;
+                cpu.fpscr = rn;
+                cpu.fpr[1] = 0.0f64.to_bits();
+                cpu.fpr[2] = (-0.0f64).to_bits();
+                cpu.fpr[3] = std::f64::consts::PI.to_bits();
+                cpu.fpr[4] = (2.0f32 as f64).to_bits();
+                cpu.fpr[5] = (3.0f32 as f64).to_bits();
+                cpu.fpr[6] = (-6.0f32 as f64).to_bits();
+                cpu.fpr[7] = (6.0f32 as f64).to_bits();
+                cpu
+            };
+            let mut ref_mem = PpcSectionMem::new();
+            ref_mem.add_readonly_region(
+                entry_pc,
+                words.iter().flat_map(|w| w.to_be_bytes()).collect(),
+            );
+            let mut ref_cpu = make_cpu();
+            let budget = words.len() as u64;
+            assert_eq!(
+                ref_cpu.run(&mut ref_mem, budget + 1, halt_pc),
+                PpcRunResult::Halted {
+                    pc: halt_pc,
+                    cycles: budget
+                }
+            );
+            let init_state = WasmCpuState::from_cpu(&make_cpu());
+            let payload = format!(
+                "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":{},\"emulateData\":false,\"tlbMode\":\"off\"}}",
+                to_hex(&wasm),
+                to_hex(init_state.as_bytes()),
+                to_hex(&guest),
+                guest_base,
+                budget,
+            );
+            let resp = run_node("run-once", &payload);
+            assert_eq!(resp["stopped"], "0", "sp_zero_cancel rn={rn}");
+            assert_eq!(resp["stepCalls"], "0", "sp_zero_cancel rn={rn}");
+            let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+            actual_state
+                .as_bytes_mut()
+                .copy_from_slice(&from_hex(&resp["stateHex"]));
+            assert_state_eq(&actual_state, &ref_cpu, &format!("sp_zero_cancel rn={rn}"));
+        }
+    }
+
+    // 3. Double-precision exponent boundaries (55, 108, 1500, 2044), 0 * subnormal,
+    //    0 / subnormal, and `fdiv` across all 4 (±a, ±b) sign combinations for BOTH
+    //    FR=0 (±1/3) and FR=1 (±2/3)!
+    {
+        let mut words: Vec<u32> = vec![
+            // Exponent boundaries: 55 + 55 (native), 2044 - 2044 (native), 108 * 108? (108+108-1023 < 108 -> use 1023 * 108 = 108 and 1500 * 1023 = 1500!)
+            a_form(63, 10, 1, 1, 0, 21, 0), // fadd f10, exp55, exp55
+            a_form(63, 11, 2, 2, 0, 20, 0), // fsub f11, exp2044, exp2044
+            a_form(63, 12, 3, 0, 4, 25, 0), // fmul f12, exp108, 1.0 (exp1023 -> prod exp=108)
+            a_form(63, 13, 5, 0, 4, 25, 0), // fmul f13, exp1500, 1.0 (prod exp=1500)
+            a_form(63, 14, 6, 0, 7, 25, 0), // fmul f14, -0.0, subnormal -> -0.0 exact
+            a_form(63, 15, 6, 7, 0, 18, 0), // fdiv f15, -0.0, subnormal -> -0.0 exact
+            // fdiv all 4 (±a, ±b) for FR=0 (1/3) and FR=1 (2/3)
+            a_form(63, 16, 4, 8, 0, 18, 0),   // +1 / +3 (FR=0)
+            a_form(63, 17, 9, 8, 0, 18, 0),   // -1 / +3 (FR=0)
+            a_form(63, 18, 4, 19, 0, 18, 0),  // +1 / -3 (FR=0)
+            a_form(63, 19, 9, 19, 0, 18, 0),  // -1 / -3 (FR=0)
+            a_form(63, 20, 22, 8, 0, 18, 0),  // +2 / +3 (FR=1)
+            a_form(63, 21, 23, 8, 0, 18, 0),  // -2 / +3 (FR=1)
+            a_form(63, 24, 22, 25, 0, 18, 0), // +2 / -3 (FR=1)
+            a_form(63, 26, 23, 25, 0, 18, 0), // -2 / -3 (FR=1)
+            0x4200_0000,                      // bdnz
+        ];
+        let halt_pc = entry_pc + (words.len() as u32) * 4;
+        let disp = entry_pc.wrapping_sub(halt_pc - 4) & 0xfffc;
+        *words.last_mut().unwrap() = (16u32 << 26) | (16 << 21) | disp;
+        let wasm = compile_region(&vec![(entry_pc, words.clone(), vec![0])], false).unwrap();
+
+        let make_cpu = || {
+            let mut cpu = PpcCpu::new();
+            cpu.pc = entry_pc;
+            cpu.ctr = 1;
+            cpu.fpr[1] = 55u64 << 52;
+            cpu.fpr[2] = 2044u64 << 52;
+            cpu.fpr[3] = 108u64 << 52;
+            cpu.fpr[4] = 1.0f64.to_bits();
+            cpu.fpr[5] = 1500u64 << 52;
+            cpu.fpr[6] = (-0.0f64).to_bits();
+            cpu.fpr[7] = 1u64; // smallest positive subnormal f64
+            cpu.fpr[8] = 3.0f64.to_bits();
+            cpu.fpr[9] = (-1.0f64).to_bits();
+            cpu.fpr[19] = (-3.0f64).to_bits();
+            cpu.fpr[22] = 2.0f64.to_bits();
+            cpu.fpr[23] = (-2.0f64).to_bits();
+            cpu.fpr[25] = (-3.0f64).to_bits();
+            cpu
+        };
+        let mut ref_mem = PpcSectionMem::new();
+        ref_mem.add_readonly_region(
+            entry_pc,
+            words.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
+        let mut ref_cpu = make_cpu();
+        let budget = words.len() as u64;
+        assert_eq!(
+            ref_cpu.run(&mut ref_mem, budget + 1, halt_pc),
+            PpcRunResult::Halted {
+                pc: halt_pc,
+                cycles: budget
+            }
+        );
+        let init_state = WasmCpuState::from_cpu(&make_cpu());
+        let payload = format!(
+            "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":{},\"emulateData\":false,\"tlbMode\":\"off\"}}",
+            to_hex(&wasm),
+            to_hex(init_state.as_bytes()),
+            to_hex(&guest),
+            guest_base,
+            budget,
+        );
+        let resp = run_node("run-once", &payload);
+        assert_eq!(resp["stopped"], "0", "double boundaries + fdiv signs");
+        assert_eq!(resp["stepCalls"], "0", "double boundaries + fdiv signs");
+        let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+        actual_state
+            .as_bytes_mut()
+            .copy_from_slice(&from_hex(&resp["stateHex"]));
+        assert_state_eq(&actual_state, &ref_cpu, "double boundaries + fdiv signs");
+    }
+
+    // 4. `fctiw`/`fctiwz` exact i32::MIN/i32::MAX boundaries + FPRF preservation.
+    {
+        let mut words: Vec<u32> = vec![
+            x_form(63, 10, 0, 1, 14, 0), // fctiw f10, -2147483648.0 (exact i32::MIN)
+            x_form(63, 11, 0, 2, 14, 0), // fctiw f11, -2147483648.5 (RN=0 ties-to-even -> -2147483648!)
+            x_form(63, 12, 0, 3, 15, 0), // fctiwz f12, 2147483647.5 (trunc -> i32::MAX, FR=0, FI=1)
+            0x4200_0000,                 // bdnz
+        ];
+        let halt_pc = entry_pc + (words.len() as u32) * 4;
+        let disp = entry_pc.wrapping_sub(halt_pc - 4) & 0xfffc;
+        *words.last_mut().unwrap() = (16u32 << 26) | (16 << 21) | disp;
+        let wasm = compile_region(&vec![(entry_pc, words.clone(), vec![0])], false).unwrap();
+
+        let make_cpu = || {
+            let mut cpu = PpcCpu::new();
+            cpu.pc = entry_pc;
+            cpu.ctr = 1;
+            // Seed non-zero FPRF (bits 15..=19 = 0x15000) to assert fctiw/fctiwz preserve FPRF!
+            cpu.fpscr = 0x0001_5000;
+            cpu.fpr[1] = (-2_147_483_648.0f64).to_bits();
+            cpu.fpr[2] = (-2_147_483_648.5f64).to_bits();
+            cpu.fpr[3] = 2_147_483_647.5f64.to_bits();
+            cpu
+        };
+        let mut ref_mem = PpcSectionMem::new();
+        ref_mem.add_readonly_region(
+            entry_pc,
+            words.iter().flat_map(|w| w.to_be_bytes()).collect(),
+        );
+        let mut ref_cpu = make_cpu();
+        let budget = words.len() as u64;
+        assert_eq!(
+            ref_cpu.run(&mut ref_mem, budget + 1, halt_pc),
+            PpcRunResult::Halted {
+                pc: halt_pc,
+                cycles: budget
+            }
+        );
+        let init_state = WasmCpuState::from_cpu(&make_cpu());
+        let payload = format!(
+            "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":{},\"emulateData\":false,\"tlbMode\":\"off\"}}",
+            to_hex(&wasm),
+            to_hex(init_state.as_bytes()),
+            to_hex(&guest),
+            guest_base,
+            budget,
+        );
+        let resp = run_node("run-once", &payload);
+        assert_eq!(resp["stopped"], "0", "fctiw boundaries");
+        assert_eq!(resp["stepCalls"], "0", "fctiw boundaries");
+        let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+        actual_state
+            .as_bytes_mut()
+            .copy_from_slice(&from_hex(&resp["stateHex"]));
+        assert_state_eq(&actual_state, &ref_cpu, "fctiw boundaries + FPRF");
+    }
+
+    // 5. Fallback boundaries: `fctiw` RN=0 on `2147483647.5` (rounds to 2^31 -> overflow!),
+    //    `fmul` at exp=107, `fdiv` at exp=1501, `stfsu` non-repackable (must NOT update r3!),
+    //    and `stfdu` TLB-miss (must NOT update r3!).
+    let fallback_cases: [(&str, u32, &str, CpuSetup); 5] = [
+        (
+            "fctiw_rn0_2147483647_5_overflow",
+            x_form(63, 3, 0, 1, 14, 0), // fctiw f3, f1
+            "off",
+            Box::new(|cpu| {
+                cpu.fpr[1] = 2_147_483_647.5f64.to_bits();
+            }),
+        ),
+        (
+            "fmul_exp107_fallback",
+            a_form(63, 3, 1, 0, 2, 25, 0), // fmul f3, f1, f2 (prod exp=107 < 108)
+            "off",
+            Box::new(|cpu| {
+                cpu.fpr[1] = 107u64 << 52;
+                cpu.fpr[2] = 1.0f64.to_bits();
+            }),
+        ),
+        (
+            "fdiv_exp1501_fallback",
+            a_form(63, 3, 1, 2, 0, 18, 0), // fdiv f3, f1, f2 (exp=1501 > 1500)
+            "off",
+            Box::new(|cpu| {
+                cpu.fpr[1] = 1501u64 << 52;
+                cpu.fpr[2] = 1.0f64.to_bits();
+            }),
+        ),
+        (
+            "stfsu_non_repackable_preserves_ra",
+            d_form(53, 1, 3, 4), // stfsu f1, 4(r3)
+            "prewarm",
+            Box::new(|cpu| {
+                cpu.gpr[3] = 0x10000;
+                cpu.fpr[1] = std::f64::consts::PI.to_bits();
+            }),
+        ),
+        (
+            "stfdu_tlb_miss_preserves_ra",
+            d_form(55, 1, 3, 8), // stfdu f1, 8(r3)
+            "off",
+            Box::new(|cpu| {
+                cpu.gpr[3] = 0x10000;
+                cpu.fpr[1] = 1.5f64.to_bits();
+            }),
+        ),
+    ];
+    for (name, instr_word, tlb_mode, setup) in fallback_cases {
+        let words = vec![0x394a_0001u32, instr_word, 0x4200_fff8];
+        let wasm = compile_region(&vec![(entry_pc, words, vec![0])], false).unwrap();
+        let mut cpu = PpcCpu::new();
+        cpu.pc = entry_pc;
+        cpu.ctr = 4;
+        cpu.gpr[10] = 7;
+        cpu.set_time_base(100);
+        setup(&mut cpu);
+
+        let mut expected_pre = cpu.clone();
+        expected_pre.gpr[10] = 8;
+        expected_pre.pc = entry_pc + 4;
+        expected_pre.set_time_base(101);
+
+        let init_state = WasmCpuState::from_cpu(&cpu);
+        let payload = format!(
+            "{{\"wasmHex\":\"{}\",\"stateHex\":\"{}\",\"guestHex\":\"{}\",\"guestBase\":{},\"budget\":100,\"emulateData\":false,\"tlbMode\":\"{}\"}}",
+            to_hex(&wasm),
+            to_hex(init_state.as_bytes()),
+            to_hex(&guest),
+            guest_base,
+            tlb_mode,
+        );
+        let resp = run_node("run-once", &payload);
+        assert_eq!(resp["stopped"], "1", "{name}: must fall back to env.step");
+        assert_eq!(resp["completed"], "1", "{name}: exact prefix count");
+        assert_eq!(resp["stepCalls"], "1", "{name}: must invoke env.step once");
+        let mut actual_state = WasmCpuState::from_cpu(&PpcCpu::new());
+        actual_state
+            .as_bytes_mut()
+            .copy_from_slice(&from_hex(&resp["stateHex"]));
+        assert_state_eq(&actual_state, &expected_pre, name);
+    }
 }
