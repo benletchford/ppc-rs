@@ -110,6 +110,9 @@ fn memory_panics_propagate_from_blocks_and_regions_without_retry() {
             let register = if op == 46 || op == 47 { 28 } else { 3 };
             check_panic((op << 26) | (register << 21) | (5 << 16), region, false);
         }
+        // String load/store immediate helpers (`lswi r3, r5, 11` and `stswi r3, r5, 11`).
+        check_panic((31 << 26) | (3 << 21) | (5 << 16) | (11 << 11) | (597 << 1), region, false);
+        check_panic((31 << 26) | (3 << 21) | (5 << 16) | (11 << 11) | (725 << 1), region, false);
     }
 }
 

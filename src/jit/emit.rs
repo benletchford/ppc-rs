@@ -124,6 +124,7 @@ struct Emitter<'a, 'f> {
     b: &'a mut FunctionBuilder<'f>,
     cpu: Value,
     ctx: Value,
+    tlb: Value,
     ptr: Type,
     sig3: SigRef,
     sig4: SigRef,
@@ -213,6 +214,12 @@ pub(super) fn build_region(
     };
     let (sig1, sig3, sig4) = (sig(1), sig(3), sig(4));
 
+    let tlb = b.ins().load(
+        ptr,
+        MemFlags::trusted(),
+        ctx,
+        std::mem::offset_of!(super::JitCtx, tlb) as i32,
+    );
     let has_edges = blocks.iter().any(|block| !block.successors.is_empty());
     let budget = has_edges.then(|| {
         b.ins().load(
@@ -247,6 +254,7 @@ pub(super) fn build_region(
         b,
         cpu,
         ctx,
+        tlb,
         ptr,
         sig3,
         sig4,
@@ -630,6 +638,48 @@ impl Emitter<'_, '_> {
         self.set_sp(Special::Xer, merged);
     }
 
+    fn xer_ca(&mut self) -> Value {
+        let xer = self.sp(Special::Xer);
+        let shifted = self.b.ins().ushr_imm(xer, 29);
+        self.b.ins().band_imm(shifted, 1)
+    }
+
+    fn cr_bit(&mut self, cr: Value, bit: u8) -> Value {
+        let shift = 31 - u32::from(bit);
+        let shifted = if shift == 0 {
+            cr
+        } else {
+            self.b.ins().ushr_imm(cr, i64::from(shift))
+        };
+        self.b.ins().band_imm(shifted, 1)
+    }
+
+    fn cr_logical(
+        &mut self,
+        bt: u8,
+        ba: u8,
+        bb: u8,
+        op: impl FnOnce(&mut FunctionBuilder<'_>, Value, Value) -> Value,
+    ) {
+        let cr = self.sp(Special::Cr);
+        let a = self.cr_bit(cr, ba);
+        let b = self.cr_bit(cr, bb);
+        let raw = op(self.b, a, b);
+        let bit = self.b.ins().band_imm(raw, 1);
+        let shift = 31 - u32::from(bt);
+        let kept = self
+            .b
+            .ins()
+            .band_imm(cr, i64::from((!(1u32 << shift)) as i32));
+        let placed = if shift == 0 {
+            bit
+        } else {
+            self.b.ins().ishl_imm(bit, i64::from(shift))
+        };
+        let merged = self.b.ins().bor(kept, placed);
+        self.set_sp(Special::Cr, merged);
+    }
+
     fn record(&mut self, rc: bool, result: Value) {
         if rc {
             self.cr0_from(result);
@@ -690,11 +740,14 @@ impl Emitter<'_, '_> {
 
     /// Emit the inline direct-TLB hit check for a `size`-byte load or store at
     /// `ea`, switch into the fast-path block, and return `(host_address, slow_block)`.
-    fn emit_direct_tlb_fast_address(
+    /// When `check_alignment` is `false` (used by byte-string `lswi`/`stswi`),
+    /// the fast path checks only that all `size` bytes fit in one 4 KiB page.
+    fn emit_direct_tlb_fast_address_checked(
         &mut self,
         ea: Value,
         size: u32,
         is_write: bool,
+        check_alignment: bool,
     ) -> (Value, Block) {
         use super::direct::{DIRECT_ENTRIES, DIRECT_PAGE_SHIFT, DirectTlb};
         let fast = self.b.create_block();
@@ -717,12 +770,7 @@ impl Emitter<'_, '_> {
         let page = self.b.ins().ushr_imm(ea, i64::from(DIRECT_PAGE_SHIFT));
         let slot = self.b.ins().band_imm(page, (DIRECT_ENTRIES - 1) as i64);
         let slot = self.b.ins().uextend(self.ptr, slot);
-        let tlb = self.b.ins().load(
-            self.ptr,
-            Self::flags(),
-            self.ctx,
-            offset_of!(super::JitCtx, tlb) as i32,
-        );
+        let tlb = self.tlb;
         let tag_offset = self.b.ins().ishl_imm(slot, 2);
         let tag_address = self.b.ins().iadd(tlb, tag_offset);
         let tag = self
@@ -732,7 +780,18 @@ impl Emitter<'_, '_> {
         let wanted = self.b.ins().iadd_imm(page, 1);
         let mut hit = self.b.ins().icmp(IntCC::Equal, tag, wanted);
         if size > 1 {
-            hit = self.direct_access_fits(ea, size, hit);
+            if check_alignment {
+                hit = self.direct_access_fits(ea, size, hit);
+            } else {
+                let page_bytes = 1u32 << DIRECT_PAGE_SHIFT;
+                let within = self.b.ins().band_imm(ea, i64::from(page_bytes - 1));
+                let fits = self.b.ins().icmp_imm(
+                    IntCC::UnsignedLessThanOrEqual,
+                    within,
+                    i64::from(page_bytes - size),
+                );
+                hit = self.b.ins().band(hit, fits);
+            }
         }
         self.b.ins().brif(hit, fast, &[], slow, &[]);
 
@@ -753,6 +812,132 @@ impl Emitter<'_, '_> {
         let within = self.b.ins().uextend(self.ptr, within);
         let address = self.b.ins().iadd(base, within);
         (address, slow)
+    }
+
+    fn emit_direct_tlb_fast_address(
+        &mut self,
+        ea: Value,
+        size: u32,
+        is_write: bool,
+    ) -> (Value, Block) {
+        self.emit_direct_tlb_fast_address_checked(ea, size, is_write, true)
+    }
+
+    fn load_string_imm(&mut self, index: u32, pc: u32, rt: u8, ra: u8, nb: u8) {
+        let n = if nb == 0 { 32u32 } else { u32::from(nb) };
+        let ea = if ra == 0 { self.c32(0) } else { self.get(ra) };
+        let done = self.b.create_block();
+        let (address, slow) = self.emit_direct_tlb_fast_address_checked(ea, n, false, false);
+        let memory = MemFlags::new().with_notrap();
+        let full_words = n / 4;
+        for k in 0..full_words {
+            let raw = self.b.ins().load(types::I32, memory, address, (k * 4) as i32);
+            let value = self.b.ins().bswap(raw);
+            let reg = (rt.wrapping_add(k as u8)) & 31;
+            self.b
+                .ins()
+                .store(Self::flags(), value, self.cpu, Self::gpr_offset(reg));
+        }
+        let rem = n % 4;
+        if rem != 0 {
+            let off = (full_words * 4) as i32;
+            let value = match rem {
+                1 => {
+                    let b0 = self.b.ins().uload8(types::I32, memory, address, off);
+                    self.b.ins().ishl_imm(b0, 24)
+                }
+                2 => {
+                    let raw = self.b.ins().load(types::I16, memory, address, off);
+                    let swapped = self.b.ins().bswap(raw);
+                    let wide = self.b.ins().uextend(types::I32, swapped);
+                    self.b.ins().ishl_imm(wide, 16)
+                }
+                _ => {
+                    let raw = self.b.ins().load(types::I16, memory, address, off);
+                    let swapped = self.b.ins().bswap(raw);
+                    let wide = self.b.ins().uextend(types::I32, swapped);
+                    let hi = self.b.ins().ishl_imm(wide, 16);
+                    let b2 = self.b.ins().uload8(types::I32, memory, address, off + 2);
+                    let mid = self.b.ins().ishl_imm(b2, 8);
+                    self.b.ins().bor(hi, mid)
+                }
+            };
+            let reg = (rt.wrapping_add(full_words as u8)) & 31;
+            self.b
+                .ins()
+                .store(Self::flags(), value, self.cpu, Self::gpr_offset(reg));
+        }
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(slow);
+        let packed = self.c32(u32::from(rt) | (n << 8));
+        let pc_value = self.c32(pc);
+        let result = self.call(helper!(lswi), true, &[ea, packed, pc_value]);
+        self.check_fault(result, index);
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(done);
+        self.may_change_code = true;
+        let reg_count = n.div_ceil(4) as u8;
+        for k in 0..reg_count {
+            self.gpr[usize::from(rt.wrapping_add(k) & 31)] = None;
+        }
+    }
+
+    fn store_string_imm(&mut self, index: u32, pc: u32, rs: u8, ra: u8, nb: u8) {
+        let n = if nb == 0 { 32u32 } else { u32::from(nb) };
+        let ea = if ra == 0 { self.c32(0) } else { self.get(ra) };
+        let reg_count = n.div_ceil(4) as u8;
+        let mut values = [ea; 8];
+        for k in 0..reg_count {
+            values[usize::from(k)] = self.get(rs.wrapping_add(k) & 31);
+        }
+        let done = self.b.create_block();
+        let (address, slow) = self.emit_direct_tlb_fast_address_checked(ea, n, true, false);
+        let memory = MemFlags::new().with_notrap();
+        let full_words = n / 4;
+        for k in 0..full_words {
+            let swapped = self.b.ins().bswap(values[k as usize]);
+            self.b
+                .ins()
+                .store(memory, swapped, address, (k * 4) as i32);
+        }
+        let rem = n % 4;
+        if rem != 0 {
+            let off = (full_words * 4) as i32;
+            let v = values[full_words as usize];
+            match rem {
+                1 => {
+                    let b0 = self.b.ins().ushr_imm(v, 24);
+                    self.b.ins().istore8(memory, b0, address, off);
+                }
+                2 => {
+                    let h = self.b.ins().ushr_imm(v, 16);
+                    let h16 = self.b.ins().ireduce(types::I16, h);
+                    let swapped = self.b.ins().bswap(h16);
+                    self.b.ins().store(memory, swapped, address, off);
+                }
+                _ => {
+                    let h = self.b.ins().ushr_imm(v, 16);
+                    let h16 = self.b.ins().ireduce(types::I16, h);
+                    let swapped = self.b.ins().bswap(h16);
+                    self.b.ins().store(memory, swapped, address, off);
+                    let b2 = self.b.ins().ushr_imm(v, 8);
+                    self.b.ins().istore8(memory, b2, address, off + 2);
+                }
+            }
+        }
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(slow);
+        let packed = self.c32(u32::from(rs) | (n << 8));
+        let pc_value = self.c32(pc);
+        let result = self.call(helper!(stswi), true, &[ea, packed, pc_value]);
+        self.check_fault(result, index);
+        self.b.ins().jump(done, &[]);
+
+        self.b.switch_to_block(done);
+        self.may_change_code = true;
     }
 
     fn load(&mut self, kind: Load, index: u32, pc: u32, rt: u8, ea: Value) {
@@ -989,6 +1174,30 @@ impl Emitter<'_, '_> {
             PpcInstr::Fctiw { frt: dest, frb, rc } => {
                 self.double_op(index, pc, dest, 0, frb, 3, rc);
             }
+            PpcInstr::Fadd {
+                frt: dest,
+                fra,
+                frb,
+                rc,
+            } => {
+                self.double_op(index, pc, dest, fra, frb, 5, rc);
+            }
+            PpcInstr::Fsub {
+                frt: dest,
+                fra,
+                frb,
+                rc,
+            } => {
+                self.double_op(index, pc, dest, fra, frb, 6, rc);
+            }
+            PpcInstr::Fmul {
+                frt: dest,
+                fra,
+                frc,
+                rc,
+            } => {
+                self.double_op(index, pc, dest, fra, frc, 7, rc);
+            }
             PpcInstr::Fdiv {
                 frt: dest,
                 fra,
@@ -996,6 +1205,13 @@ impl Emitter<'_, '_> {
                 rc,
             } => {
                 self.double_op(index, pc, dest, fra, frb, 1, rc);
+            }
+            PpcInstr::Frsp {
+                frt: dest,
+                frb,
+                rc,
+            } => {
+                self.double_op(index, pc, dest, 0, frb, 8, rc);
             }
             PpcInstr::Fcmpo { bf, fra, frb } => {
                 self.double_op(index, pc, bf, fra, frb, 2, false);
@@ -1087,7 +1303,35 @@ impl Emitter<'_, '_> {
                 }
                 self.fp_available = true;
             }
-            PpcInstr::Fmadds {
+            PpcInstr::Fmadd {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fmsub {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fnmadd {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fnmsub {
+                frt,
+                fra,
+                frc,
+                frb,
+                rc,
+            }
+            | PpcInstr::Fmadds {
                 frt,
                 fra,
                 frc,
@@ -1115,15 +1359,40 @@ impl Emitter<'_, '_> {
                 frb,
                 rc,
             } => {
-                let subtract_b =
-                    matches!(instr, PpcInstr::Fmsubs { .. } | PpcInstr::Fnmsubs { .. });
-                let negate_result =
-                    matches!(instr, PpcInstr::Fnmadds { .. } | PpcInstr::Fnmsubs { .. });
-                let fields =
-                    helpers::fp_mul_add_fields(frt, fra, frc, frb, subtract_b, negate_result, rc);
+                let single = matches!(
+                    instr,
+                    PpcInstr::Fmadds { .. }
+                        | PpcInstr::Fmsubs { .. }
+                        | PpcInstr::Fnmadds { .. }
+                        | PpcInstr::Fnmsubs { .. }
+                );
+                let subtract_b = matches!(
+                    instr,
+                    PpcInstr::Fmsub { .. }
+                        | PpcInstr::Fnmsub { .. }
+                        | PpcInstr::Fmsubs { .. }
+                        | PpcInstr::Fnmsubs { .. }
+                );
+                let negate_result = matches!(
+                    instr,
+                    PpcInstr::Fnmadd { .. }
+                        | PpcInstr::Fnmsub { .. }
+                        | PpcInstr::Fnmadds { .. }
+                        | PpcInstr::Fnmsubs { .. }
+                );
+                let fields = helpers::fp_mul_add_fields(
+                    frt,
+                    fra,
+                    frc,
+                    frb,
+                    single,
+                    subtract_b,
+                    negate_result,
+                    rc,
+                );
                 let fields = self.c32(fields);
                 let pc_value = self.c32(pc);
-                let result = self.call(helper!(single_mul_add), false, &[fields, pc_value]);
+                let result = self.call(helper!(fp_mul_add), false, &[fields, pc_value]);
                 self.check_fault(result, index);
                 if rc {
                     self.special[Special::Cr.slot()] = None;
@@ -1271,6 +1540,103 @@ impl Emitter<'_, '_> {
                 self.set(rt, value);
                 self.record(rc, value);
             }
+            PpcInstr::Subfc {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            } => {
+                let (a, b) = (self.get(ra), self.get(rb));
+                let value = self.b.ins().isub(b, a);
+                let carry = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, b, a);
+                self.set(rt, value);
+                self.set_ca(carry);
+                self.record(rc, value);
+            }
+            PpcInstr::Subfe {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            } => {
+                let (a, b) = (self.get(ra), self.get(rb));
+                let not_a = self.b.ins().bnot(a);
+                let sum = self.b.ins().iadd(not_a, b);
+                let carry1 = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, not_a);
+                let ca = self.xer_ca();
+                let value = self.b.ins().iadd(sum, ca);
+                let carry2 = self.b.ins().icmp(IntCC::UnsignedLessThan, value, sum);
+                let carry = self.b.ins().bor(carry1, carry2);
+                self.set(rt, value);
+                self.set_ca(carry);
+                self.record(rc, value);
+            }
+            PpcInstr::Addze {
+                rt,
+                ra,
+                oe: false,
+                rc,
+            } => {
+                let a = self.get(ra);
+                let ca = self.xer_ca();
+                let value = self.b.ins().iadd(a, ca);
+                let carry = self.b.ins().icmp(IntCC::UnsignedLessThan, value, a);
+                self.set(rt, value);
+                self.set_ca(carry);
+                self.record(rc, value);
+            }
+            PpcInstr::Addme {
+                rt,
+                ra,
+                oe: false,
+                rc,
+            } => {
+                let a = self.get(ra);
+                let ca = self.xer_ca();
+                let sum = self.b.ins().iadd_imm(a, -1);
+                let carry1 = self.b.ins().icmp_imm(IntCC::NotEqual, a, 0);
+                let value = self.b.ins().iadd(sum, ca);
+                let carry2 = self.b.ins().icmp(IntCC::UnsignedLessThan, value, sum);
+                let carry = self.b.ins().bor(carry1, carry2);
+                self.set(rt, value);
+                self.set_ca(carry);
+                self.record(rc, value);
+            }
+            PpcInstr::Subfze {
+                rt,
+                ra,
+                oe: false,
+                rc,
+            } => {
+                let a = self.get(ra);
+                let not_a = self.b.ins().bnot(a);
+                let ca = self.xer_ca();
+                let value = self.b.ins().iadd(not_a, ca);
+                let carry = self.b.ins().icmp(IntCC::UnsignedLessThan, value, not_a);
+                self.set(rt, value);
+                self.set_ca(carry);
+                self.record(rc, value);
+            }
+            PpcInstr::Subfme {
+                rt,
+                ra,
+                oe: false,
+                rc,
+            } => {
+                let a = self.get(ra);
+                let not_a = self.b.ins().bnot(a);
+                let ca = self.xer_ca();
+                let sum = self.b.ins().iadd_imm(not_a, -1);
+                let carry1 = self.b.ins().icmp_imm(IntCC::NotEqual, not_a, 0);
+                let value = self.b.ins().iadd(sum, ca);
+                let carry2 = self.b.ins().icmp(IntCC::UnsignedLessThan, value, sum);
+                let carry = self.b.ins().bor(carry1, carry2);
+                self.set(rt, value);
+                self.set_ca(carry);
+                self.record(rc, value);
+            }
             PpcInstr::Neg {
                 rt,
                 ra,
@@ -1294,6 +1660,26 @@ impl Emitter<'_, '_> {
                 self.set(rt, value);
                 self.record(rc, value);
             }
+            PpcInstr::Mulhw { rt, ra, rb, rc } => {
+                let (a, b) = (self.get(ra), self.get(rb));
+                let a64 = self.b.ins().sextend(types::I64, a);
+                let b64 = self.b.ins().sextend(types::I64, b);
+                let prod = self.b.ins().imul(a64, b64);
+                let hi = self.b.ins().ushr_imm(prod, 32);
+                let value = self.b.ins().ireduce(types::I32, hi);
+                self.set(rt, value);
+                self.record(rc, value);
+            }
+            PpcInstr::Mulhwu { rt, ra, rb, rc } => {
+                let (a, b) = (self.get(ra), self.get(rb));
+                let a64 = self.b.ins().uextend(types::I64, a);
+                let b64 = self.b.ins().uextend(types::I64, b);
+                let prod = self.b.ins().imul(a64, b64);
+                let hi = self.b.ins().ushr_imm(prod, 32);
+                let value = self.b.ins().ireduce(types::I32, hi);
+                self.set(rt, value);
+                self.record(rc, value);
+            }
             PpcInstr::Divw {
                 rt,
                 ra,
@@ -1312,6 +1698,23 @@ impl Emitter<'_, '_> {
                 let quotient = self.b.ins().sdiv(a, safe_b);
                 let zero = self.c32(0);
                 let value = self.b.ins().select(invalid, zero, quotient);
+                self.set(rt, value);
+                self.record(rc, value);
+            }
+            PpcInstr::Divwu {
+                rt,
+                ra,
+                rb,
+                oe: false,
+                rc,
+            } => {
+                let (a, b) = (self.get(ra), self.get(rb));
+                let zero_divisor = self.b.ins().icmp_imm(IntCC::Equal, b, 0);
+                let one = self.c32(1);
+                let safe_b = self.b.ins().select(zero_divisor, one, b);
+                let quotient = self.b.ins().udiv(a, safe_b);
+                let zero = self.c32(0);
+                let value = self.b.ins().select(zero_divisor, zero, quotient);
                 self.set(rt, value);
                 self.record(rc, value);
             }
@@ -1533,6 +1936,73 @@ impl Emitter<'_, '_> {
                 let value = self.get(rs);
                 self.set_sp(special, value);
             }
+            PpcInstr::Mfcr { rt } => {
+                let cr = self.sp(Special::Cr);
+                self.set(rt, cr);
+            }
+            PpcInstr::Mtcrf { fxm, rs } => {
+                let mut mask = 0u32;
+                for i in 0..8u8 {
+                    if (fxm >> (7 - i)) & 1 != 0 {
+                        mask |= 0x0Fu32 << (28 - u32::from(i) * 4);
+                    }
+                }
+                if mask == u32::MAX {
+                    let value = self.get(rs);
+                    self.set_sp(Special::Cr, value);
+                } else if mask != 0 {
+                    let cr = self.sp(Special::Cr);
+                    let value = self.get(rs);
+                    let kept = self.b.ins().band_imm(cr, i64::from((!mask) as i32));
+                    let inserted = self.b.ins().band_imm(value, i64::from(mask as i32));
+                    let merged = self.b.ins().bor(kept, inserted);
+                    self.set_sp(Special::Cr, merged);
+                }
+            }
+            PpcInstr::Mcrf { bf, bfa } => {
+                let cr = self.sp(Special::Cr);
+                let shift = 28 - 4 * u32::from(bfa);
+                let shifted = if shift == 0 {
+                    cr
+                } else {
+                    self.b.ins().ushr_imm(cr, i64::from(shift))
+                };
+                let nibble = self.b.ins().band_imm(shifted, 0xf);
+                self.set_cr_field(bf, nibble);
+            }
+            PpcInstr::Crand { bt, ba, bb } => {
+                self.cr_logical(bt, ba, bb, |b, l, r| b.ins().band(l, r));
+            }
+            PpcInstr::Cror { bt, ba, bb } => {
+                self.cr_logical(bt, ba, bb, |b, l, r| b.ins().bor(l, r));
+            }
+            PpcInstr::Crxor { bt, ba, bb } => {
+                self.cr_logical(bt, ba, bb, |b, l, r| b.ins().bxor(l, r));
+            }
+            PpcInstr::Crnand { bt, ba, bb } => {
+                self.cr_logical(bt, ba, bb, |b, l, r| {
+                    let v = b.ins().band(l, r);
+                    b.ins().bnot(v)
+                });
+            }
+            PpcInstr::Crnor { bt, ba, bb } => {
+                self.cr_logical(bt, ba, bb, |b, l, r| {
+                    let v = b.ins().bor(l, r);
+                    b.ins().bnot(v)
+                });
+            }
+            PpcInstr::Creqv { bt, ba, bb } => {
+                self.cr_logical(bt, ba, bb, |b, l, r| {
+                    let v = b.ins().bxor(l, r);
+                    b.ins().bnot(v)
+                });
+            }
+            PpcInstr::Crandc { bt, ba, bb } => {
+                self.cr_logical(bt, ba, bb, |b, l, r| b.ins().band_not(l, r));
+            }
+            PpcInstr::Crorc { bt, ba, bb } => {
+                self.cr_logical(bt, ba, bb, |b, l, r| b.ins().bor_not(l, r));
+            }
             PpcInstr::B {
                 displacement,
                 aa,
@@ -1592,6 +2062,12 @@ impl Emitter<'_, '_> {
                     let value = self.get(reg);
                     self.store(helper!(stw), index, pc, ea, value);
                 }
+            }
+            PpcInstr::Lswi { rt, ra, nb } => {
+                self.load_string_imm(index, pc, rt, ra, nb);
+            }
+            PpcInstr::Stswi { rs, ra, nb } => {
+                self.store_string_imm(index, pc, rs, ra, nb);
             }
             PpcInstr::Lbz { rt, ra, d } => {
                 let ea = self.d_ea(ra, d);
@@ -1708,6 +2184,16 @@ impl Emitter<'_, '_> {
                 };
                 self.store(function, index, pc, ea, value);
                 self.set(ra, ea);
+            }
+            PpcInstr::Stfiwx { frs, ra, rb } => {
+                self.ensure_fp_available(index, pc);
+                let ea = self.x_ea(ra, rb);
+                let bits =
+                    self.b
+                        .ins()
+                        .load(types::I64, Self::flags(), self.cpu, Self::fpr_offset(frs));
+                let low = self.b.ins().ireduce(types::I32, bits);
+                self.store(helper!(stw), index, pc, ea, low);
             }
             // Floating point: direct-TLB fast path with helper fallback.
             PpcInstr::Lfs { frt: fr, ra, d }

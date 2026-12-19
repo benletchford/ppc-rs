@@ -14,8 +14,10 @@ use crate::PpcMemory;
 /// Guest page size covered by one entry: the 4 KiB pages of the
 /// `PpcMemory::direct_*_page` methods.
 pub(crate) const DIRECT_PAGE_SHIFT: u32 = 12;
-/// Number of entries; a power of two.
-pub(crate) const DIRECT_ENTRIES: usize = 256;
+/// Number of entries; a power of two. 1024 entries cover 4 MiB of guest
+/// pages while keeping all four tag/base table offsets within ARM64's
+/// single-instruction immediate addressing range.
+pub(crate) const DIRECT_ENTRIES: usize = 1024;
 
 /// The table read by generated code. `tags[i]` is the page number plus one of
 /// the page whose first byte is at `bases[i]`, or zero for an empty entry.
