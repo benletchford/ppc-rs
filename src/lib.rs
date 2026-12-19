@@ -1956,10 +1956,8 @@ impl PpcCpu {
                 } else {
                     ApStatus::OK
                 };
-            let delivered_largest =
-                (narrowed.value.to_bits() as u32 & 0x7fff_ffff) == 0x7f7f_ffff;
-            let adjusted =
-                self.fp_adjusted_single_conversion(bits, &mut status, delivered_largest);
+            let delivered_largest = (narrowed.value.to_bits() as u32 & 0x7fff_ffff) == 0x7f7f_ffff;
+            let adjusted = self.fp_adjusted_single_conversion(bits, &mut status, delivered_largest);
             let result = StatusAnd {
                 status,
                 value: source,
@@ -2026,7 +2024,11 @@ impl PpcCpu {
                     b_bits
                 };
                 if a_zero && b_zero {
-                    (Self::fp_exact_zero_sum_bits(a_bits, b_eff_bits, 0), false, false)
+                    (
+                        Self::fp_exact_zero_sum_bits(a_bits, b_eff_bits, 0),
+                        false,
+                        false,
+                    )
                 } else if a_zero {
                     if !(1..=2046).contains(&b_exp) {
                         return false;

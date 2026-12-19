@@ -796,23 +796,23 @@ fn double_fast_path_operand(state: &mut u64) -> u64 {
     let r = next();
     let sign = r & (1u64 << 63);
     let exp = match (r >> 3) % 16 {
-        0 => 0,                                       // zero or subnormal
-        1 => 2047,                                    // inf or NaN
-        2 => 1 + (next() % 4),                        // min normal
-        3 => 53 + (next() % 5),                       // TwoSum / mul lower boundary
-        4 => 106 + (next() % 5),                      // mul product lower boundary
-        5 => 198 + (next() % 5),                      // FMA lower boundary
-        6 => 1798 + (next() % 5),                     // FMA upper boundary
-        7 => 2043 + (next() % 4),                     // upper normal boundary
-        8 => 1020 + (next() % 8),                     // small exponent cluster (cancellation/ties)
-        _ => 200 + (next() % 1600),                   // broad normal range
+        0 => 0,                     // zero or subnormal
+        1 => 2047,                  // inf or NaN
+        2 => 1 + (next() % 4),      // min normal
+        3 => 53 + (next() % 5),     // TwoSum / mul lower boundary
+        4 => 106 + (next() % 5),    // mul product lower boundary
+        5 => 198 + (next() % 5),    // FMA lower boundary
+        6 => 1798 + (next() % 5),   // FMA upper boundary
+        7 => 2043 + (next() % 4),   // upper normal boundary
+        8 => 1020 + (next() % 8),   // small exponent cluster (cancellation/ties)
+        _ => 200 + (next() % 1600), // broad normal range
     };
     let frac = match (r >> 11) % 6 {
-        0 => 0,                                       // exact power of two or zero/inf
-        1 => 1,                                       // minimal ULP
-        2 => (1u64 << 52) - 1,                        // all ones
+        0 => 0,                // exact power of two or zero/inf
+        1 => 1,                // minimal ULP
+        2 => (1u64 << 52) - 1, // all ones
         3 => (next() & 0x000f_ffff_ffff_ffff) & !((1u64 << (next() % 52)) - 1),
-        4 => (next() & 0xff) << 44,                   // few significant bits (exact/half-ULP ties)
+        4 => (next() & 0xff) << 44, // few significant bits (exact/half-ULP ties)
         _ => next() & 0x000f_ffff_ffff_ffff,
     };
     sign | (exp << 52) | frac

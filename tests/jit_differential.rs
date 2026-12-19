@@ -2081,21 +2081,21 @@ fn extended_integer_cr_string_and_double_fp_instructions_match_interpreter() {
 
     // 2. Condition Register ops: `mfcr`, `mtcrf`, `mcrf`, and all 8 CR logical ops.
     let cr_words = [
-        x_form(31, 3, 0, 0, 19, 0),            // mfcr r3
+        x_form(31, 3, 0, 0, 19, 0),                         // mfcr r3
         (31 << 26) | (4 << 21) | (0x00 << 12) | (144 << 1), // mtcrf 0x00, r4
         (31 << 26) | (4 << 21) | (0xff << 12) | (144 << 1), // mtcrf 0xff, r4
         (31 << 26) | (4 << 21) | (0x5a << 12) | (144 << 1), // mtcrf 0x5a, r4
-        (19 << 26) | (0 << 23) | (7 << 18),    // mcrf cr0, cr7
-        (19 << 26) | (7 << 23) | (0 << 18),    // mcrf cr7, cr0
-        (19 << 26) | (3 << 23) | (5 << 18),    // mcrf cr3, cr5
-        x_form(19, 0, 1, 31, 257, 0),          // crand
-        x_form(19, 31, 0, 15, 449, 0),         // cror
-        x_form(19, 12, 3, 29, 193, 0),         // crxor
-        x_form(19, 5, 5, 31, 225, 0),          // crnand
-        x_form(19, 30, 0, 31, 33, 0),          // crnor
-        x_form(19, 7, 14, 21, 289, 0),         // creqv
-        x_form(19, 18, 2, 19, 129, 0),         // crandc
-        x_form(19, 25, 31, 0, 417, 0),         // crorc
+        (19 << 26) | (0 << 23) | (7 << 18),                 // mcrf cr0, cr7
+        (19 << 26) | (7 << 23) | (0 << 18),                 // mcrf cr7, cr0
+        (19 << 26) | (3 << 23) | (5 << 18),                 // mcrf cr3, cr5
+        x_form(19, 0, 1, 31, 257, 0),                       // crand
+        x_form(19, 31, 0, 15, 449, 0),                      // cror
+        x_form(19, 12, 3, 29, 193, 0),                      // crxor
+        x_form(19, 5, 5, 31, 225, 0),                       // crnand
+        x_form(19, 30, 0, 31, 33, 0),                       // crnor
+        x_form(19, 7, 14, 21, 289, 0),                      // creqv
+        x_form(19, 18, 2, 19, 129, 0),                      // crandc
+        x_form(19, 25, 31, 0, 417, 0),                      // crorc
     ];
     for seed in 1..=60 {
         let expected = run(&cr_words, seed, PpcAlignmentPolicy::Trap, 200, false, None);
@@ -2120,7 +2120,10 @@ fn extended_integer_cr_string_and_double_fp_instructions_match_interpreter() {
             for seed in 1..=8 {
                 let expected = run(&prog, seed, policy, 200, false, Some(3));
                 let actual = run(&prog, seed, policy, 200, true, Some(3));
-                assert_eq!(expected, actual, "lswi/stswi nb={nb} policy={policy:?} seed={seed}");
+                assert_eq!(
+                    expected, actual,
+                    "lswi/stswi nb={nb} policy={policy:?} seed={seed}"
+                );
             }
         }
     }
@@ -2128,8 +2131,8 @@ fn extended_integer_cr_string_and_double_fp_instructions_match_interpreter() {
     // and partial fault at end of DATA region.
     for &(start_ea, rt, ra, nb, warm_tlb) in &[
         (DATA + 4096 - 3, 10u32, 5u32, 11u32, false), // page crossing
-        (DATA + 17, 5u32, 5u32, 12u32, true),         // rt == ra overlap on warm direct-TLB fast path
-        (0u32, 10u32, 0u32, 8u32, false),             // ra == 0 (EA = 0, unmapped fault)
+        (DATA + 17, 5u32, 5u32, 12u32, true), // rt == ra overlap on warm direct-TLB fast path
+        (0u32, 10u32, 0u32, 8u32, false),     // ra == 0 (EA = 0, unmapped fault)
         (DATA + DATA_LEN as u32 - 5, 10u32, 5u32, 16u32, false), // partial fault mid-lswi/stswi
     ] {
         for xo in [597u32, 725u32] {
@@ -2183,7 +2186,7 @@ fn extended_integer_cr_string_and_double_fp_instructions_match_interpreter() {
 
     // 4. `stfiwx`: direct-TLB aligned store, alignment trap, EmulateData, and MSR[FP]=0.
     let stfiwx_loop = [
-        x_form(31, 3, 5, 7, 983, 0), // stfiwx f3, r5, r7
+        x_form(31, 3, 5, 7, 983, 0),                 // stfiwx f3, r5, r7
         (16 << 26) | (16 << 21) | (0xfffc & 0xffff), // bdnz -4
     ];
     for policy in [PpcAlignmentPolicy::Trap, PpcAlignmentPolicy::EmulateData] {
@@ -2222,12 +2225,42 @@ fn extended_integer_cr_string_and_double_fp_instructions_match_interpreter() {
     for &w in &fp_words {
         for fpscr in [0u32, 1, 2, 3] {
             for seed in 1..=20 {
-                let expected = run_fp(&[w], seed, PpcAlignmentPolicy::Trap, 100, false, None, fpscr, true);
-                let actual = run_fp(&[w], seed, PpcAlignmentPolicy::Trap, 100, true, None, fpscr, true);
-                assert_eq!(expected, actual, "fp word={w:#010x} fpscr={fpscr} seed={seed}");
+                let expected = run_fp(
+                    &[w],
+                    seed,
+                    PpcAlignmentPolicy::Trap,
+                    100,
+                    false,
+                    None,
+                    fpscr,
+                    true,
+                );
+                let actual = run_fp(
+                    &[w],
+                    seed,
+                    PpcAlignmentPolicy::Trap,
+                    100,
+                    true,
+                    None,
+                    fpscr,
+                    true,
+                );
+                assert_eq!(
+                    expected, actual,
+                    "fp word={w:#010x} fpscr={fpscr} seed={seed}"
+                );
             }
         }
-        let expected = run_fp(&[w], 1, PpcAlignmentPolicy::Trap, 100, false, None, 0, false);
+        let expected = run_fp(
+            &[w],
+            1,
+            PpcAlignmentPolicy::Trap,
+            100,
+            false,
+            None,
+            0,
+            false,
+        );
         let actual = run_fp(&[w], 1, PpcAlignmentPolicy::Trap, 100, true, None, 0, false);
         assert_eq!(expected, actual, "fp unavailable word={w:#010x}");
     }

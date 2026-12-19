@@ -831,7 +831,10 @@ impl Emitter<'_, '_> {
         let memory = MemFlags::new().with_notrap();
         let full_words = n / 4;
         for k in 0..full_words {
-            let raw = self.b.ins().load(types::I32, memory, address, (k * 4) as i32);
+            let raw = self
+                .b
+                .ins()
+                .load(types::I32, memory, address, (k * 4) as i32);
             let value = self.b.ins().bswap(raw);
             let reg = (rt.wrapping_add(k as u8)) & 31;
             self.b
@@ -898,9 +901,7 @@ impl Emitter<'_, '_> {
         let full_words = n / 4;
         for k in 0..full_words {
             let swapped = self.b.ins().bswap(values[k as usize]);
-            self.b
-                .ins()
-                .store(memory, swapped, address, (k * 4) as i32);
+            self.b.ins().store(memory, swapped, address, (k * 4) as i32);
         }
         let rem = n % 4;
         if rem != 0 {
@@ -1206,11 +1207,7 @@ impl Emitter<'_, '_> {
             } => {
                 self.double_op(index, pc, dest, fra, frb, 1, rc);
             }
-            PpcInstr::Frsp {
-                frt: dest,
-                frb,
-                rc,
-            } => {
+            PpcInstr::Frsp { frt: dest, frb, rc } => {
                 self.double_op(index, pc, dest, 0, frb, 8, rc);
             }
             PpcInstr::Fcmpo { bf, fra, frb } => {
