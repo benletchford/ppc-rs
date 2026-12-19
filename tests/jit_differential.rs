@@ -2082,11 +2082,11 @@ fn extended_integer_cr_string_and_double_fp_instructions_match_interpreter() {
     // 2. Condition Register ops: `mfcr`, `mtcrf`, `mcrf`, and all 8 CR logical ops.
     let cr_words = [
         x_form(31, 3, 0, 0, 19, 0),                         // mfcr r3
-        (31 << 26) | (4 << 21) | (0x00 << 12) | (144 << 1), // mtcrf 0x00, r4
+        (31 << 26) | (4 << 21) | (144 << 1),                // mtcrf 0x00, r4
         (31 << 26) | (4 << 21) | (0xff << 12) | (144 << 1), // mtcrf 0xff, r4
         (31 << 26) | (4 << 21) | (0x5a << 12) | (144 << 1), // mtcrf 0x5a, r4
-        (19 << 26) | (0 << 23) | (7 << 18),                 // mcrf cr0, cr7
-        (19 << 26) | (7 << 23) | (0 << 18),                 // mcrf cr7, cr0
+        (19 << 26) | (7 << 18),                             // mcrf cr0, cr7
+        (19 << 26) | (7 << 23),                             // mcrf cr7, cr0
         (19 << 26) | (3 << 23) | (5 << 18),                 // mcrf cr3, cr5
         x_form(19, 0, 1, 31, 257, 0),                       // crand
         x_form(19, 31, 0, 15, 449, 0),                      // cror
