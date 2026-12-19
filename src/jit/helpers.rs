@@ -9,8 +9,8 @@
 
 use super::JitCtx;
 use crate::{
-    ApDouble, ApRound, FPSCR_VXIDI, FPSCR_VXSOFT, FPSCR_VXZDZ, Float, FpBinaryOperation,
-    FpMulAddControl, PpcAlignmentPolicy, PpcCpu, PpcException, PpcMemoryAccess, PpcStepResult,
+    ApRound, FpBinaryOperation, FpMulAddControl, PpcAlignmentPolicy, PpcCpu, PpcException,
+    PpcMemoryAccess, PpcNoopMemoryWriteObserver, PpcStepResult,
 };
 
 pub(super) const FAULT_BIT: u32 = 32;
@@ -44,16 +44,17 @@ const FP_REGISTER_MASK: u32 = 31;
 const FP_A_SHIFT: u32 = 5;
 const FP_B_SHIFT: u32 = 10;
 const FP_OPERATION_SHIFT: u32 = 15;
-const FP_OPERATION_MASK: u32 = 7;
-const FP_RECORD_BIT: u32 = 1 << 18;
+const FP_OPERATION_MASK: u32 = 15;
+const FP_RECORD_BIT: u32 = 1 << 19;
 
-// Compact argument for single-precision multiply-add (`fmadds`/`fmsubs`/
-// `fnmadds`/`fnmsubs`).
+// Compact argument for single- and double-precision multiply-add (`fmadd[s]`/
+// `fmsub[s]`/`fnmadd[s]`/`fnmsub[s]`).
 const FP_FMA_C_SHIFT: u32 = 10;
 const FP_FMA_B_SHIFT: u32 = 15;
 const FP_FMA_SUBTRACT_B_BIT: u32 = 1 << 20;
 const FP_FMA_NEGATE_BIT: u32 = 1 << 21;
 const FP_FMA_RECORD_BIT: u32 = 1 << 22;
+const FP_FMA_SINGLE_BIT: u32 = 1 << 23;
 
 pub(super) fn fp_fields(dest: u8, a: u8, b: u8, operation: u32, record: bool) -> u32 {
     u32::from(dest)
@@ -63,11 +64,13 @@ pub(super) fn fp_fields(dest: u8, a: u8, b: u8, operation: u32, record: bool) ->
         | if record { FP_RECORD_BIT } else { 0 }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fp_mul_add_fields(
     frt: u8,
     fra: u8,
     frc: u8,
     frb: u8,
+    single: bool,
     subtract_b: bool,
     negate_result: bool,
     record: bool,
@@ -76,12 +79,13 @@ pub(super) fn fp_mul_add_fields(
         | (u32::from(fra) << FP_A_SHIFT)
         | (u32::from(frc) << FP_FMA_C_SHIFT)
         | (u32::from(frb) << FP_FMA_B_SHIFT)
+        | if single { FP_FMA_SINGLE_BIT } else { 0 }
         | if subtract_b { FP_FMA_SUBTRACT_B_BIT } else { 0 }
         | if negate_result { FP_FMA_NEGATE_BIT } else { 0 }
         | if record { FP_FMA_RECORD_BIT } else { 0 }
 }
 
-/// Execute a decoded double-precision operation or ordered comparison.
+/// Execute a decoded double-precision operation, `frsp`, or FP comparison.
 pub(super) extern "C" fn double_op(ctx: *mut JitCtx, fields: u32, pc: u32) -> u64 {
     guard(ctx, Some(pc), |ctx| {
         let cpu = unsafe { &mut *ctx.cpu };
@@ -107,29 +111,7 @@ pub(super) extern "C" fn double_op(ctx: *mut JitCtx, fields: u32, pc: u32) -> u6
                 cpu.finish_fp_record(rc);
             }
             1 => {
-                let mut result = ApDouble::from_bits(u128::from(a))
-                    .div_r(ApDouble::from_bits(u128::from(b)), cpu.fp_rounding_mode());
-                let truncated = ApDouble::from_bits(u128::from(a))
-                    .div_r(ApDouble::from_bits(u128::from(b)), ApRound::TowardZero)
-                    .value;
-                let default = if PpcCpu::fp_is_zero(a) && PpcCpu::fp_is_zero(b) {
-                    FPSCR_VXZDZ
-                } else if PpcCpu::fp_is_infinite(a) && PpcCpu::fp_is_infinite(b) {
-                    FPSCR_VXIDI
-                } else {
-                    FPSCR_VXSOFT
-                };
-                let invalid = PpcCpu::fp_invalid_flags(a, Some(b), default);
-                let adjusted = cpu.fp_adjusted_binary_result(
-                    a,
-                    b,
-                    FpBinaryOperation::Divide,
-                    false,
-                    &mut result,
-                );
-                cpu.finish_ap_double_result_adjusted(
-                    dest, result, truncated, adjusted, invalid, rc,
-                );
+                cpu.execute_double_binary(dest, a, b, FpBinaryOperation::Divide, rc);
             }
             2 => {
                 cpu.execute_fp_compare(dest, a, b, true);
@@ -144,8 +126,20 @@ pub(super) extern "C" fn double_op(ctx: *mut JitCtx, fields: u32, pc: u32) -> u6
                 }
                 cpu.finish_fp_record(rc);
             }
-            _ => {
+            4 => {
                 cpu.execute_fp_compare(dest, a, b, false);
+            }
+            5 => {
+                cpu.execute_double_binary(dest, a, b, FpBinaryOperation::Add, rc);
+            }
+            6 => {
+                cpu.execute_double_binary(dest, a, b, FpBinaryOperation::Subtract, rc);
+            }
+            7 => {
+                cpu.execute_double_binary(dest, a, b, FpBinaryOperation::Multiply, rc);
+            }
+            _ => {
+                cpu.execute_frsp(dest, b, rc);
             }
         }
         0
@@ -189,8 +183,9 @@ pub(super) extern "C" fn single_binary(ctx: *mut JitCtx, fields: u32, pc: u32) -
     })
 }
 
-/// Execute a decoded single-precision multiply-add using the shared FPSCR logic.
-pub(super) extern "C" fn single_mul_add(ctx: *mut JitCtx, fields: u32, pc: u32) -> u64 {
+/// Execute a decoded single- or double-precision multiply-add using the shared
+/// FPSCR logic.
+pub(super) extern "C" fn fp_mul_add(ctx: *mut JitCtx, fields: u32, pc: u32) -> u64 {
     guard(ctx, Some(pc), |ctx| {
         let cpu = unsafe { &mut *ctx.cpu };
         if !cpu.msr_fp_available() {
@@ -205,7 +200,7 @@ pub(super) extern "C" fn single_mul_add(ctx: *mut JitCtx, fields: u32, pc: u32) 
         let frc = ((fields >> FP_FMA_C_SHIFT) & FP_REGISTER_MASK) as u8;
         let frb = ((fields >> FP_FMA_B_SHIFT) & FP_REGISTER_MASK) as u8;
         let control = FpMulAddControl {
-            single: true,
+            single: fields & FP_FMA_SINGLE_BIT != 0,
             subtract_b: fields & FP_FMA_SUBTRACT_B_BIT != 0,
             negate_result: fields & FP_FMA_NEGATE_BIT != 0,
         };
@@ -387,3 +382,40 @@ fp_helper!(stfs, 4, Store, fill_write, |cpu, mem, ea, fr| mem
     .write_u32_be(ea, cpu.fp_single_bits(cpu.fpr[fr])));
 fp_helper!(stfd, 8, Store, fill_write, |cpu, mem, ea, fr| mem
     .write_u64_be(ea, cpu.fpr[fr]));
+
+/// Slow-path `lswi`: reads `n` bytes starting at `ea` into GPRs starting at `rt`
+/// (`packed = rt | (n << 8)`), filling the direct-read TLB on success.
+pub(super) extern "C" fn lswi(ctx: *mut JitCtx, ea: u32, packed: u32, pc: u32) -> u64 {
+    guard(ctx, Some(pc), |ctx| {
+        ctx.called_memory = 1;
+        // SAFETY: see `step`.
+        let (cpu, mem) = unsafe { (&mut *ctx.cpu, &mut *ctx.mem) };
+        let rt = (packed & 0x1F) as u8;
+        let n = packed >> 8;
+        if let Some(early) = cpu.step_load_string(mem, rt, ea, n) {
+            return stop(ctx, pc, early);
+        }
+        // SAFETY: see `load_helper!`.
+        unsafe { (*ctx.tlb).fill(&mut *ctx.mem, ea) };
+        0
+    })
+}
+
+/// Slow-path `stswi`: writes `n` bytes from GPRs starting at `rs` to `ea`
+/// (`packed = rs | (n << 8)`), filling the direct-write TLB on success.
+pub(super) extern "C" fn stswi(ctx: *mut JitCtx, ea: u32, packed: u32, pc: u32) -> u64 {
+    guard(ctx, Some(pc), |ctx| {
+        ctx.called_memory = 1;
+        // SAFETY: see `step`.
+        let (cpu, mem) = unsafe { (&mut *ctx.cpu, &mut *ctx.mem) };
+        let rs = (packed & 0x1F) as u8;
+        let n = packed >> 8;
+        let mut observer = PpcNoopMemoryWriteObserver;
+        if let Some(early) = cpu.step_store_string(mem, &mut observer, rs, ea, n) {
+            return stop(ctx, pc, early);
+        }
+        // SAFETY: see `store_helper!`.
+        unsafe { (*ctx.tlb).fill_write(&mut *ctx.mem, ea) };
+        0
+    })
+}

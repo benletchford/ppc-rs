@@ -781,3 +781,155 @@ fn fsubs_int32_to_float_idiom_operates_on_full_double_operands() {
         }
     }
 }
+
+/// Operands biased toward double-precision fast-path edges: normal doubles
+/// across wide exponents, exact zeros, near-cancellation pairs, half-ULP ties,
+/// exponent boundaries (54/55, 107/108, 199/200, 1800/1801, 2044/2045),
+/// subnormals, infinities, and NaNs.
+fn double_fast_path_operand(state: &mut u64) -> u64 {
+    let mut next = || {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    };
+    let r = next();
+    let sign = r & (1u64 << 63);
+    let exp = match (r >> 3) % 16 {
+        0 => 0,                     // zero or subnormal
+        1 => 2047,                  // inf or NaN
+        2 => 1 + (next() % 4),      // min normal
+        3 => 53 + (next() % 5),     // TwoSum / mul lower boundary
+        4 => 106 + (next() % 5),    // mul product lower boundary
+        5 => 198 + (next() % 5),    // FMA lower boundary
+        6 => 1798 + (next() % 5),   // FMA upper boundary
+        7 => 2043 + (next() % 4),   // upper normal boundary
+        8 => 1020 + (next() % 8),   // small exponent cluster (cancellation/ties)
+        _ => 200 + (next() % 1600), // broad normal range
+    };
+    let frac = match (r >> 11) % 6 {
+        0 => 0,                // exact power of two or zero/inf
+        1 => 1,                // minimal ULP
+        2 => (1u64 << 52) - 1, // all ones
+        3 => (next() & 0x000f_ffff_ffff_ffff) & !((1u64 << (next() % 52)) - 1),
+        4 => (next() & 0xff) << 44, // few significant bits (exact/half-ULP ties)
+        _ => next() & 0x000f_ffff_ffff_ffff,
+    };
+    sign | (exp << 52) | frac
+}
+
+#[test]
+fn fast_double_binary_matches_the_software_reference() {
+    let iterations: u64 = std::env::var("PPC_FP_FAST_ITERATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200_000);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut fast_hits = 0u64;
+    let (mut cpu, mut reference) = (PpcCpu::new(), PpcCpu::new());
+    for i in 0..iterations {
+        let a = double_fast_path_operand(&mut state);
+        let b = if i % 7 == 0 {
+            // Bias toward exact or near cancellation.
+            a ^ (1u64 << 63) ^ (state & 0x3)
+        } else {
+            double_fast_path_operand(&mut state)
+        };
+        let operation = [
+            FpBinaryOperation::Add,
+            FpBinaryOperation::Subtract,
+            FpBinaryOperation::Multiply,
+        ][(i % 3) as usize];
+        // Exercise RN=0 frequently (fast path) plus non-zero modes (fallback).
+        let rn = if i % 8 == 0 { (state as u32) & 3 } else { 0 };
+        let fpscr = ((state as u32) & 0x9ff8_00fc) | rn;
+        for target in [&mut cpu, &mut reference] {
+            target.fpscr = fpscr;
+            target.fpr[3] = state;
+            target.cr = 0;
+            target.pc = 0;
+        }
+        let rc = state & (1 << 40) != 0;
+        let fast = cpu.try_fast_double_binary(3, a, b, operation, rc);
+        reference.double_binary_reference(3, a, b, operation, rc);
+        if fast {
+            fast_hits += 1;
+            assert_eq!(
+                (cpu.fpr[3], cpu.fpscr, cpu.cr, cpu.pc),
+                (
+                    reference.fpr[3],
+                    reference.fpscr,
+                    reference.cr,
+                    reference.pc
+                ),
+                "double binary op={} a={a:#018x} b={b:#018x} init_fpscr={fpscr:#010x}",
+                i % 3
+            );
+        }
+    }
+    assert!(
+        fast_hits > iterations / 3,
+        "double binary fast path rarely taken: {fast_hits}/{iterations}"
+    );
+}
+
+#[test]
+fn fast_double_mul_add_matches_the_software_reference() {
+    let iterations: u64 = std::env::var("PPC_FP_FAST_ITERATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200_000);
+    let mut state = 0xd1b5_4a32_d192_ed03u64;
+    let mut fast_hits = 0u64;
+    let (mut cpu, mut reference) = (PpcCpu::new(), PpcCpu::new());
+    for i in 0..iterations {
+        let a = double_fast_path_operand(&mut state);
+        let c = double_fast_path_operand(&mut state);
+        let b = if i % 7 == 0 {
+            // Near-cancellation against a*c to exercise d_lo / error cancellation guards.
+            let p = f64::from_bits(a) * f64::from_bits(c);
+            if p.is_finite() {
+                (-p).to_bits() ^ (state & 0x7)
+            } else {
+                double_fast_path_operand(&mut state)
+            }
+        } else {
+            double_fast_path_operand(&mut state)
+        };
+        let control = FpMulAddControl {
+            single: false,
+            subtract_b: (i & 1) != 0,
+            negate_result: (i & 2) != 0,
+        };
+        let rn = if i % 8 == 0 { (state as u32) & 3 } else { 0 };
+        let fpscr = ((state as u32) & 0x9ff8_00fc) | rn;
+        for target in [&mut cpu, &mut reference] {
+            target.fpscr = fpscr;
+            target.fpr[3] = state;
+            target.cr = 0;
+            target.pc = 0;
+        }
+        let rc = state & (1 << 40) != 0;
+        let fast = cpu.try_fast_double_mul_add(3, a, c, b, control, rc);
+        reference.fp_mul_add_reference(3, a, c, b, control, rc);
+        if fast {
+            fast_hits += 1;
+            assert_eq!(
+                (cpu.fpr[3], cpu.fpscr, cpu.cr, cpu.pc),
+                (
+                    reference.fpr[3],
+                    reference.fpscr,
+                    reference.cr,
+                    reference.pc
+                ),
+                "double fma sub={} neg={} a={a:#018x} c={c:#018x} b={b:#018x} init_fpscr={fpscr:#010x}",
+                control.subtract_b,
+                control.negate_result
+            );
+        }
+    }
+    assert!(
+        fast_hits > iterations / 10,
+        "double fma fast path rarely taken: {fast_hits}/{iterations}"
+    );
+}

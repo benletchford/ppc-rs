@@ -1998,3 +1998,270 @@ fn retired_jit_modules_remain_executable_after_module_rotation() {
     assert_eq!(stats.blocks_compiled, u64::from(BLOCK_COUNT));
     assert_eq!(stats.block_runs, 2 * u64::from(BLOCK_COUNT));
 }
+
+fn a_form(op: u32, frt: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26) | (frt << 21) | (fra << 16) | (frb << 11) | (frc << 6) | (xo << 1) | rc
+}
+
+#[test]
+fn extended_integer_cr_string_and_double_fp_instructions_match_interpreter() {
+    // 1. Carry/extended arithmetic (`subfc`, `subfe`, `addze`, `addme`, `subfze`,
+    //    `subfme`), high-word multiplies (`mulhw`, `mulhwu`), and `divwu`.
+    let int_words = [
+        x_form(31, 3, 4, 8, 8, 0),    // subfc r3, r4, r8
+        x_form(31, 3, 4, 8, 8, 1),    // subfc. r3, r4, r8
+        x_form(31, 9, 4, 8, 136, 0),  // subfe r9, r4, r8
+        x_form(31, 9, 4, 8, 136, 1),  // subfe. r9, r4, r8
+        x_form(31, 10, 4, 0, 202, 0), // addze r10, r4
+        x_form(31, 10, 4, 0, 202, 1), // addze. r10, r4
+        x_form(31, 11, 4, 0, 234, 0), // addme r11, r4
+        x_form(31, 11, 4, 0, 234, 1), // addme. r11, r4
+        x_form(31, 12, 4, 0, 200, 0), // subfze r12, r4
+        x_form(31, 12, 4, 0, 200, 1), // subfze. r12, r4
+        x_form(31, 13, 4, 0, 232, 0), // subfme r13, r4
+        x_form(31, 13, 4, 0, 232, 1), // subfme. r13, r4
+        x_form(31, 14, 4, 8, 75, 0),  // mulhw r14, r4, r8
+        x_form(31, 14, 4, 8, 75, 1),  // mulhw. r14, r4, r8
+        x_form(31, 15, 4, 8, 11, 0),  // mulhwu r15, r4, r8
+        x_form(31, 15, 4, 8, 11, 1),  // mulhwu. r15, r4, r8
+        x_form(31, 16, 4, 8, 459, 0), // divwu r16, r4, r8
+        x_form(31, 16, 4, 8, 459, 1), // divwu. r16, r4, r8
+    ];
+    for seed in 1..=80 {
+        for &w in &int_words {
+            let expected = run(&[w], seed, PpcAlignmentPolicy::Trap, 100, false, None);
+            let actual = run(&[w], seed, PpcAlignmentPolicy::Trap, 100, true, None);
+            assert_eq!(expected, actual, "int seed={seed} word={w:#010x}");
+        }
+    }
+    // Exhaustive edge values for carry/divide/mulhw boundaries — run each
+    // instruction individually so `ca` reaches carry-in instructions unmodified.
+    let edges: [u32; 6] = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    let mut mem = PpcSectionMem::new();
+    let mut code = Vec::with_capacity(int_words.len() * 8);
+    for &w in &int_words {
+        code.extend_from_slice(&w.to_be_bytes());
+        code.extend_from_slice(&0x4e80_0020u32.to_be_bytes());
+    }
+    mem.add_readonly_region(CODE, code);
+    let mut interp = PpcCpu::new();
+    let mut jit = PpcCpu::new();
+    jit.enable_jit(PpcJitConfig {
+        threshold: 0,
+        verify: true,
+        background: false,
+        ..Default::default()
+    })
+    .unwrap();
+    for (idx, &w) in int_words.iter().enumerate() {
+        let pc = CODE + (idx as u32) * 8;
+        for &va in &edges {
+            for &vb in &edges {
+                for ca in [0u32, 1u32 << 29] {
+                    for cpu in [&mut interp, &mut jit] {
+                        cpu.pc = pc;
+                        cpu.lr = 0;
+                        cpu.cr = 0;
+                        cpu.gpr[4] = va;
+                        cpu.gpr[8] = vb;
+                        cpu.xer = ca;
+                        let r =
+                            cpu.run_with_imports(&mut mem, 20, 0, 0, 0, |_, _, _| unreachable!());
+                        assert_eq!(r, PpcRunResult::Halted { pc: 0, cycles: 2 });
+                    }
+                    assert_eq!(
+                        (interp.gpr, interp.cr, interp.xer),
+                        (jit.gpr, jit.cr, jit.xer),
+                        "edge word={w:#010x} va={va:#x} vb={vb:#x} ca={ca:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Condition Register ops: `mfcr`, `mtcrf`, `mcrf`, and all 8 CR logical ops.
+    let cr_words = [
+        x_form(31, 3, 0, 0, 19, 0),                         // mfcr r3
+        (31 << 26) | (4 << 21) | (144 << 1),                // mtcrf 0x00, r4
+        (31 << 26) | (4 << 21) | (0xff << 12) | (144 << 1), // mtcrf 0xff, r4
+        (31 << 26) | (4 << 21) | (0x5a << 12) | (144 << 1), // mtcrf 0x5a, r4
+        (19 << 26) | (7 << 18),                             // mcrf cr0, cr7
+        (19 << 26) | (7 << 23),                             // mcrf cr7, cr0
+        (19 << 26) | (3 << 23) | (5 << 18),                 // mcrf cr3, cr5
+        x_form(19, 0, 1, 31, 257, 0),                       // crand
+        x_form(19, 31, 0, 15, 449, 0),                      // cror
+        x_form(19, 12, 3, 29, 193, 0),                      // crxor
+        x_form(19, 5, 5, 31, 225, 0),                       // crnand
+        x_form(19, 30, 0, 31, 33, 0),                       // crnor
+        x_form(19, 7, 14, 21, 289, 0),                      // creqv
+        x_form(19, 18, 2, 19, 129, 0),                      // crandc
+        x_form(19, 25, 31, 0, 417, 0),                      // crorc
+    ];
+    for seed in 1..=60 {
+        let expected = run(&cr_words, seed, PpcAlignmentPolicy::Trap, 200, false, None);
+        let actual = run(&cr_words, seed, PpcAlignmentPolicy::Trap, 200, true, None);
+        assert_eq!(expected, actual, "cr seed={seed}");
+    }
+
+    // 3. `lswi` and `stswi`: direct-TLB fast path (including unaligned under Trap),
+    //    register wraparound past r31->r0, `ra` overlap, page-crossing, and partial faults.
+    for nb in [0u32, 1, 2, 3, 4, 5, 6, 7, 11, 16, 29, 31] {
+        for policy in [PpcAlignmentPolicy::Trap, PpcAlignmentPolicy::EmulateData] {
+            // Prime direct-TLB on DATA page via a warm loop (3 iterations):
+            // iteration 0 fills TLB via slow path, iterations 1..2 execute direct-TLB fast path.
+            let prog = [
+                // lswi r29, r5, nb (wraps r29->r30->r31->r0.. for nb >= 13)
+                x_form(31, 29, 5, nb, 597, 0),
+                // stswi r29, r6, nb
+                x_form(31, 29, 6, nb, 725, 0),
+                // bdnz -8 (loop 3 times)
+                (16 << 26) | (16 << 21) | (0xfff8 & 0xffff),
+            ];
+            for seed in 1..=8 {
+                let expected = run(&prog, seed, policy, 200, false, Some(3));
+                let actual = run(&prog, seed, policy, 200, true, Some(3));
+                assert_eq!(
+                    expected, actual,
+                    "lswi/stswi nb={nb} policy={policy:?} seed={seed}"
+                );
+            }
+        }
+    }
+    // Page-crossing, `ra` overlap (warm direct-TLB fast path), `ra == 0`,
+    // and partial fault at end of DATA region.
+    for &(start_ea, rt, ra, nb, warm_tlb) in &[
+        (DATA + 4096 - 3, 10u32, 5u32, 11u32, false), // page crossing
+        (DATA + 17, 5u32, 5u32, 12u32, true), // rt == ra overlap on warm direct-TLB fast path
+        (0u32, 10u32, 0u32, 8u32, false),     // ra == 0 (EA = 0, unmapped fault)
+        (DATA + DATA_LEN as u32 - 5, 10u32, 5u32, 16u32, false), // partial fault mid-lswi/stswi
+    ] {
+        for xo in [597u32, 725u32] {
+            let word = x_form(31, rt, ra, nb, xo, 0);
+            let mut words = Vec::new();
+            if warm_tlb {
+                // Prime direct-read and direct-write TLB entries for DATA page first.
+                words.push(d_form(32, 3, 6, 0)); // lwz r3, 0(r6)
+                words.push(d_form(36, 3, 6, 0)); // stw r3, 0(r6)
+            }
+            words.push(word);
+            words.push(0x4e80_0020u32);
+            let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            code.extend_from_slice(&0x6000_0000u32.to_be_bytes());
+            let mut mem_i = PpcSectionMem::new();
+            let mut mem_j = PpcSectionMem::new();
+            for m in [&mut mem_i, &mut mem_j] {
+                m.add_readonly_region(CODE, code.clone());
+                m.add_region(DATA, (0..DATA_LEN).map(|i| (i * 13 + 5) as u8).collect());
+            }
+            let mut interp = PpcCpu::new();
+            let mut jit = PpcCpu::new();
+            jit.enable_jit(PpcJitConfig {
+                threshold: 0,
+                verify: true,
+                background: false,
+                ..Default::default()
+            })
+            .unwrap();
+            for cpu in [&mut interp, &mut jit] {
+                cpu.pc = CODE;
+                cpu.gpr[5] = start_ea;
+                cpu.gpr[6] = DATA;
+                for r in 10..20 {
+                    cpu.gpr[r] = 0x1122_3344u32.wrapping_add(r as u32);
+                }
+            }
+            let ri = interp.run_with_imports(&mut mem_i, 50, 0, 0, 0, |_, _, _| unreachable!());
+            let rj = jit.run_with_imports(&mut mem_j, 50, 0, 0, 0, |_, _, _| unreachable!());
+            let mut di = vec![0u8; DATA_LEN];
+            let mut dj = vec![0u8; DATA_LEN];
+            mem_i.read_bytes_into(DATA, &mut di).unwrap();
+            mem_j.read_bytes_into(DATA, &mut dj).unwrap();
+            assert_eq!(
+                (ri, interp.gpr, interp.pc, di),
+                (rj, jit.gpr, jit.pc, dj),
+                "string edge ea={start_ea:#x} rt={rt} ra={ra} nb={nb} xo={xo}"
+            );
+        }
+    }
+
+    // 4. `stfiwx`: direct-TLB aligned store, alignment trap, EmulateData, and MSR[FP]=0.
+    let stfiwx_loop = [
+        x_form(31, 3, 5, 7, 983, 0),                 // stfiwx f3, r5, r7
+        (16 << 26) | (16 << 21) | (0xfffc & 0xffff), // bdnz -4
+    ];
+    for policy in [PpcAlignmentPolicy::Trap, PpcAlignmentPolicy::EmulateData] {
+        for fp_avail in [true, false] {
+            for seed in 1..=12 {
+                let expected = run_fp(&stfiwx_loop, seed, policy, 100, false, Some(3), 0, fp_avail);
+                let actual = run_fp(&stfiwx_loop, seed, policy, 100, true, Some(3), 0, fp_avail);
+                assert_eq!(
+                    expected, actual,
+                    "stfiwx policy={policy:?} fp={fp_avail} seed={seed}"
+                );
+            }
+        }
+    }
+
+    // 5. Double-precision arithmetic (`fadd`, `fsub`, `fmul`, `fmadd`, `fmsub`,
+    //    `fnmadd`, `fnmsub`) and `frsp` across all rounding modes, `Rc`, and MSR[FP]=0.
+    let fp_words = [
+        a_form(63, 3, 2, 4, 0, 21, 0), // fadd
+        a_form(63, 3, 2, 4, 0, 21, 1), // fadd.
+        a_form(63, 3, 2, 4, 0, 20, 0), // fsub
+        a_form(63, 3, 2, 4, 0, 20, 1), // fsub.
+        a_form(63, 3, 2, 0, 4, 25, 0), // fmul
+        a_form(63, 3, 2, 0, 4, 25, 1), // fmul.
+        a_form(63, 3, 2, 4, 5, 29, 0), // fmadd
+        a_form(63, 3, 2, 4, 5, 29, 1), // fmadd.
+        a_form(63, 3, 2, 4, 5, 28, 0), // fmsub
+        a_form(63, 3, 2, 4, 5, 28, 1), // fmsub.
+        a_form(63, 3, 2, 4, 5, 31, 0), // fnmadd
+        a_form(63, 3, 2, 4, 5, 31, 1), // fnmadd.
+        a_form(63, 3, 2, 4, 5, 30, 0), // fnmsub
+        a_form(63, 3, 2, 4, 5, 30, 1), // fnmsub.
+        x_form(63, 3, 0, 4, 12, 0),    // frsp
+        x_form(63, 3, 0, 4, 12, 1),    // frsp.
+    ];
+    for &w in &fp_words {
+        for fpscr in [0u32, 1, 2, 3] {
+            for seed in 1..=20 {
+                let expected = run_fp(
+                    &[w],
+                    seed,
+                    PpcAlignmentPolicy::Trap,
+                    100,
+                    false,
+                    None,
+                    fpscr,
+                    true,
+                );
+                let actual = run_fp(
+                    &[w],
+                    seed,
+                    PpcAlignmentPolicy::Trap,
+                    100,
+                    true,
+                    None,
+                    fpscr,
+                    true,
+                );
+                assert_eq!(
+                    expected, actual,
+                    "fp word={w:#010x} fpscr={fpscr} seed={seed}"
+                );
+            }
+        }
+        let expected = run_fp(
+            &[w],
+            1,
+            PpcAlignmentPolicy::Trap,
+            100,
+            false,
+            None,
+            0,
+            false,
+        );
+        let actual = run_fp(&[w], 1, PpcAlignmentPolicy::Trap, 100, true, None, 0, false);
+        assert_eq!(expected, actual, "fp unavailable word={w:#010x}");
+    }
+}
