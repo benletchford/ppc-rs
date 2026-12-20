@@ -2081,7 +2081,34 @@ impl PpcCpu {
                     (p_bits, inexact, incremented)
                 }
             }
-            FpBinaryOperation::Divide => return false,
+            FpBinaryOperation::Divide => {
+                if b_zero {
+                    return false;
+                }
+                if a_zero {
+                    if !(1..=2046).contains(&b_exp) {
+                        return false;
+                    }
+                    ((a_bits ^ b_bits) & SIGN_MASK, false, false)
+                } else {
+                    if !(108..=2045).contains(&a_exp) || !(108..=2045).contains(&b_exp) {
+                        return false;
+                    }
+                    let a = f64::from_bits(a_bits);
+                    let b = f64::from_bits(b_bits);
+                    let q = a / b;
+                    let q_bits = q.to_bits();
+                    let q_exp = (q_bits >> 52) & 0x7ff;
+                    if !(108..=2045).contains(&q_exp) {
+                        return false;
+                    }
+                    let rem = (-q).mul_add(b, a);
+                    let inexact = rem != 0.0;
+                    let incremented =
+                        inexact && ((q_bits ^ rem.to_bits() ^ b_bits) & SIGN_MASK) != 0;
+                    (q_bits, inexact, incremented)
+                }
+            }
         };
         let status = if inexact {
             ApStatus::INEXACT
@@ -2924,7 +2951,7 @@ const FPSCR_XE: u8 = 28;
 const fn fpscr_bit_mask(bit: u8) -> u32 {
     1u32 << (31 - bit)
 }
-const FPSCR_VX_BITS_MASK: u32 = fpscr_bit_mask(FPSCR_VXSNAN)
+pub(crate) const FPSCR_VX_BITS_MASK: u32 = fpscr_bit_mask(FPSCR_VXSNAN)
     | fpscr_bit_mask(FPSCR_VXISI)
     | fpscr_bit_mask(FPSCR_VXIDI)
     | fpscr_bit_mask(FPSCR_VXZDZ)
@@ -2933,7 +2960,7 @@ const FPSCR_VX_BITS_MASK: u32 = fpscr_bit_mask(FPSCR_VXSNAN)
     | fpscr_bit_mask(FPSCR_VXSOFT)
     | fpscr_bit_mask(FPSCR_VXSQRT)
     | fpscr_bit_mask(FPSCR_VXCVI);
-const FPSCR_ENABLE_BITS_MASK: u32 = fpscr_bit_mask(FPSCR_VE)
+pub(crate) const FPSCR_ENABLE_BITS_MASK: u32 = fpscr_bit_mask(FPSCR_VE)
     | fpscr_bit_mask(FPSCR_OE)
     | fpscr_bit_mask(FPSCR_UE)
     | fpscr_bit_mask(FPSCR_ZE)

@@ -2265,3 +2265,239 @@ fn extended_integer_cr_string_and_double_fp_instructions_match_interpreter() {
         assert_eq!(expected, actual, "fp unavailable word={w:#010x}");
     }
 }
+
+#[test]
+fn inline_fp_deferred_fpscr_side_exits_and_faults_match_interpreter() {
+    // Multi-instruction chains exercising:
+    //  1) Coalesced sticky XX/FX across inexact-then-exact ops + preserved FPRF across fctiw/fctiwz
+    //  2) Mid-block FP side-exit (overflow / NaN / non-RN0 / out-of-range fctiw) flushing deferred FPSCR
+    //  3) Mid-block memory fault (unmapped store / alignment trap) flushing deferred FPSCR
+    //  4) Exact-single provenance through fmr/fneg/fabs/fnabs/stfs and fsubs int32->f32 Sterbenz idiom
+    //  5) fcmpu/fcmpo NaN side-exit advancing pc by 4 and matching CR/FPSCR/time_base
+    let programs: [&[u32]; 7] = [
+        // Chain: inexact fdivs -> exact fadds -> fctiw -> stfs -> fmadds -> fmr -> fneg -> stfs
+        &[
+            a_form(59, 4, 1, 2, 0, 18, 0), // fdivs f4, f1, f2 (inexact)
+            a_form(59, 5, 4, 3, 0, 21, 0), // fadds f5, f4, f3
+            x_form(63, 6, 0, 5, 14, 0),    // fctiw f6, f5 (preserves FPRF from f5)
+            d_form(52, 5, 5, 0),           // stfs f5, 0(r5) (proven single)
+            a_form(59, 7, 4, 5, 3, 29, 0), // fmadds f7, f4, f3, f5
+            x_form(63, 8, 0, 7, 72, 0),    // fmr f8, f7
+            x_form(63, 9, 0, 8, 40, 0),    // fneg f9, f8
+            d_form(52, 9, 5, 4),           // stfs f9, 4(r5)
+        ],
+        // Inexact op followed by a mid-block side-exit (overflow or NaN in fadds/fmadds) then tail op
+        &[
+            a_form(59, 4, 1, 2, 0, 18, 0), // fdivs f4, f1, f2 (sets deferred XX/FX)
+            a_form(59, 5, 10, 11, 0, 21, 0), // fadds f5, f10, f11 (side-exits on Inf/NaN/overflow)
+            a_form(59, 6, 4, 3, 0, 20, 0), // fsubs f6, f4, f3
+        ],
+        // Inexact op followed by a faulting store (unmapped address in r8)
+        &[
+            a_form(59, 4, 1, 2, 0, 18, 0), // fdivs f4, f1, f2 (sets deferred XX/FX/FPRF)
+            a_form(59, 5, 4, 0, 3, 25, 0), // fmuls f5, f4, f3
+            d_form(36, 3, 8, 0),           // stw r3, 0(r8) -> MemoryFault
+            a_form(59, 6, 5, 3, 0, 21, 0), // fadds f6, f5, f3 (must not run)
+        ],
+        // Deferred inexact followed by fcmpu & fcmpo (including NaN side-exit) and conditional branch
+        &[
+            a_form(59, 4, 1, 2, 0, 18, 0),     // fdivs f4, f1, f2
+            x_form(63, 1 << 2, 4, 10, 0, 0),   // fcmpu cr1, f4, f10
+            x_form(63, 2 << 2, 10, 11, 32, 0), // fcmpo cr2, f10, f11
+            a_form(59, 5, 4, 3, 0, 21, 0),     // fadds f5, f4, f3
+        ],
+        // Sterbenz fsubs (int32 -> f32 idiom) + frsp + double fadd/fsub + fctiwz
+        &[
+            a_form(59, 4, 12, 13, 0, 20, 0), // fsubs f4, f12, f13 (int32->f32 double pair)
+            x_form(63, 5, 0, 12, 12, 0),     // frsp f5, f12
+            a_form(63, 6, 12, 13, 0, 21, 0), // fadd f6, f12, f13
+            a_form(63, 7, 6, 13, 0, 20, 0),  // fsub f7, f6, f13
+            x_form(63, 8, 0, 4, 15, 0),      // fctiwz f8, f4
+        ],
+        // Single FMA variants (fmadds, fmsubs, fnmadds, fnmsubs) with zero/sign/midpoint combinations
+        &[
+            a_form(59, 4, 1, 3, 2, 29, 0),   // fmadds f4, f1, f2, f3
+            a_form(59, 5, 1, 3, 2, 28, 0),   // fmsubs f5, f1, f2, f3
+            a_form(59, 6, 4, 14, 15, 31, 0), // fnmadds f6, f4, f15, f14
+            a_form(59, 7, 5, 14, 15, 30, 0), // fnmsubs f7, f5, f15, f14
+            d_form(52, 7, 5, 8),             // stfs f7, 8(r5)
+        ],
+        // Deferred inexact op followed by faulting stfs (unmapped address in r8)
+        &[
+            a_form(59, 4, 1, 2, 0, 18, 0), // fdivs f4, f1, f2 (sets deferred XX/FX/FPRF)
+            d_form(52, 4, 8, 0),           // stfs f4, 0(r8) -> MemoryFault via fp_access slow path
+            a_form(59, 6, 4, 3, 0, 21, 0), // fadds f6, f4, f3 (must not run)
+        ],
+    ];
+
+    let special_fprs: [[u64; 16]; 5] = [
+        // Normal singles + Inf/NaN in f10/f11 + int32->f32 pair in f12/f13 + ±0.0 in f14/f15
+        [
+            0,
+            f64::from(1.0f32).to_bits(),
+            f64::from(3.0f32).to_bits(),
+            f64::from(2.0f32).to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            f64::from(f32::MAX).to_bits(),
+            f64::from(f32::MAX).to_bits(),
+            0x4330_0000_8000_1234,
+            0x4330_0000_8000_0000,
+            0.0f64.to_bits(),
+            (-0.0f64).to_bits(),
+        ],
+        // qNaN + sNaN in f10/f11 + exact cancellation + -0.0
+        [
+            0,
+            f64::from(-7.0f32).to_bits(),
+            f64::from(11.0f32).to_bits(),
+            f64::from(0.5f32).to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x7ff8_0000_0000_0001, // qNaN
+            0x7ff0_0000_0000_0001, // sNaN
+            (-2_147_483_648.5f64).to_bits(),
+            (2_147_483_647.5f64).to_bits(),
+            (-0.0f64).to_bits(),
+            (-0.0f64).to_bits(),
+        ],
+        // Large exponent gap (single + tiny single) + subnormal single
+        [
+            0,
+            f64::from(1.0f32).to_bits(),
+            f64::from(7.0f32).to_bits(),
+            f64::from(1.0e-20f32).to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            f64::from(f32::from_bits(1)).to_bits(), // smallest f32 subnormal
+            f64::from(1.0f32).to_bits(),
+            0x4330_0000_7fff_ffff,
+            0x4330_0000_8000_0000,
+            f64::from(1.5f32).to_bits(),
+            f64::from(-1.5f32).to_bits(),
+        ],
+        // Exact powers of two (exact ops followed by exact ops)
+        [
+            0,
+            f64::from(4.0f32).to_bits(),
+            f64::from(2.0f32).to_bits(),
+            f64::from(-2.0f32).to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            f64::from(-4.0f32).to_bits(),
+            f64::from(0.0f32).to_bits(),
+            (-0.0f64).to_bits(),
+            0.0f64.to_bits(),
+            f64::from(2.0f32).to_bits(),
+            f64::from(0.0f32).to_bits(),
+        ],
+        // FMA double-rounding boundary: f1*f2 + f3 = (2^-24 - 2^-54) + (1 + 2^-23)
+        // fma_f64 rounds to exact f32 midpoint (low28 == 0), exercising fma_safe == false side-exit.
+        [
+            0,
+            f64::from((1.0f32 + 2.0f32.powi(-15)) * 2.0f32.powi(-12)).to_bits(),
+            f64::from((1.0f32 - 2.0f32.powi(-15)) * 2.0f32.powi(-12)).to_bits(),
+            f64::from(1.0f32 + 2.0f32.powi(-23)).to_bits(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            f64::from(1.0f32).to_bits(),
+            f64::from(3.0f32).to_bits(),
+            f64::from(2.0f32).to_bits(),
+            f64::from(1.0f32).to_bits(),
+            f64::from(1.0f32).to_bits(),
+            f64::from(-1.0f32).to_bits(),
+        ],
+    ];
+
+    for (prog_idx, words) in programs.iter().enumerate() {
+        for (case_idx, fprs) in special_fprs.iter().enumerate() {
+            for fpscr in [
+                0u32,
+                1,
+                2,
+                3,
+                1 << 3,               // XE
+                1 << 25,              // XX
+                (1 << 24) | (1 << 7), // VXSNAN | VE (VX initially 0 -> must set VX & FEX)
+                (1 << 29) | (1 << 7), // VX | VE (no VX_* bits -> must clear VX & FEX)
+            ] {
+                let run_one = |jit: bool| -> Outcome {
+                    let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+                    code.extend_from_slice(&0x4e80_0020u32.to_be_bytes()); // blr
+                    let mut memory = PpcSectionMem::new();
+                    memory.add_readonly_region(CODE, code);
+                    memory.add_region(DATA, vec![0u8; DATA_LEN as usize]);
+                    let mut cpu = PpcCpu::new();
+                    cpu.fpscr = fpscr;
+                    cpu.set_msr_fp_available(true);
+                    cpu.pc = CODE;
+                    cpu.lr = 0;
+                    cpu.gpr[5] = DATA + 16;
+                    cpu.gpr[8] = 0xdead_0000; // unmapped for MemoryFault test
+                    for (r, &bits) in fprs.iter().enumerate() {
+                        cpu.fpr[r] = bits;
+                    }
+                    if jit {
+                        cpu.enable_jit(PpcJitConfig {
+                            threshold: 0,
+                            verify: true,
+                            jitdump: false,
+                            background: false,
+                            hot_threshold: 0,
+                        })
+                        .expect("enable_jit");
+                    }
+                    let result =
+                        cpu.run_with_imports(&mut memory, 200, 0, 0, 0, |_, _, _| unreachable!());
+                    if jit {
+                        assert!(
+                            cpu.jit_stats().block_runs > 0,
+                            "expected JIT to run native block for prog={prog_idx} case={case_idx}"
+                        );
+                    }
+                    let mut mem_slice = vec![0u8; 32];
+                    memory.read_bytes_into(DATA + 16, &mut mem_slice).unwrap();
+                    Outcome {
+                        result,
+                        pc: cpu.pc,
+                        gpr: cpu.gpr,
+                        fpr: cpu.fpr,
+                        cr: cpu.cr,
+                        xer: cpu.xer,
+                        lr: cpu.lr,
+                        ctr: cpu.ctr,
+                        fpscr: cpu.fpscr,
+                        time_base: cpu.time_base(),
+                        data: mem_slice,
+                    }
+                };
+                let expected = run_one(false);
+                let actual = run_one(true);
+                assert_eq!(
+                    expected, actual,
+                    "prog={prog_idx} case={case_idx} fpscr={fpscr:#010x}"
+                );
+            }
+        }
+    }
+}
