@@ -2446,7 +2446,7 @@ fn inline_fp_deferred_fpscr_side_exits_and_faults_match_interpreter() {
                     code.extend_from_slice(&0x4e80_0020u32.to_be_bytes()); // blr
                     let mut memory = PpcSectionMem::new();
                     memory.add_readonly_region(CODE, code);
-                    memory.add_region(DATA, vec![0u8; DATA_LEN as usize]);
+                    memory.add_region(DATA, vec![0u8; DATA_LEN]);
                     let mut cpu = PpcCpu::new();
                     cpu.fpscr = fpscr;
                     cpu.set_msr_fp_available(true);
