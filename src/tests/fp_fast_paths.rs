@@ -839,7 +839,8 @@ fn fast_double_binary_matches_the_software_reference() {
             FpBinaryOperation::Add,
             FpBinaryOperation::Subtract,
             FpBinaryOperation::Multiply,
-        ][(i % 3) as usize];
+            FpBinaryOperation::Divide,
+        ][(i % 4) as usize];
         // Exercise RN=0 frequently (fast path) plus non-zero modes (fallback).
         let rn = if i % 8 == 0 { (state as u32) & 3 } else { 0 };
         let fpscr = ((state as u32) & 0x9ff8_00fc) | rn;
@@ -863,7 +864,7 @@ fn fast_double_binary_matches_the_software_reference() {
                     reference.pc
                 ),
                 "double binary op={} a={a:#018x} b={b:#018x} init_fpscr={fpscr:#010x}",
-                i % 3
+                i % 4
             );
         }
     }
