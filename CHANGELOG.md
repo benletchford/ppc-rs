@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.10.0](https://github.com/benletchford/ppc-rs/compare/ppc-v0.9.3...ppc-v0.10.0) (2026-12-21)
+
+
+### Features
+
+* **jit-wasm:** add opt-in WebAssembly region JIT backend with shared region builder ([#133](https://github.com/benletchford/ppc-rs/issues/133)) ([0ee0ee5](https://github.com/benletchford/ppc-rs/commit/0ee0ee53caa43e8b2ea55865edf9b228e6eee9ed))
+
+
+### Performance Improvements
+
+* **jit-wasm:** lower PowerPC floating-point and multiple-word instructions to WebAssembly ([4470c17](https://github.com/benletchford/ppc-rs/commit/4470c1760407d2d20eecee328847345ee2522665))
+* **jit:** add direct-TLB FP load/store, inline FP moves, and keep GPRs across FP ops ([#132](https://github.com/benletchford/ppc-rs/issues/132)) ([bf17300](https://github.com/benletchford/ppc-rs/commit/bf17300e78ae62baeb5ba5528adfc2c693a38997))
+* **jit:** inline hot floating-point operations and defer FPSCR updates ([#137](https://github.com/benletchford/ppc-rs/issues/137)) ([b279525](https://github.com/benletchford/ppc-rs/commit/b2795251c0e56d0faf74c4862a9dab3d5cb6cc5d))
+* **jit:** lower hot integer, CR, string, and double-FP ops and grow direct TLB ([00e3e95](https://github.com/benletchford/ppc-rs/commit/00e3e95a54bec859d5ee56000138908c8d3961d9))
+* **jit:** rotate JITModule and reuse Cranelift contexts ([#131](https://github.com/benletchford/ppc-rs/issues/131)) ([c2ed01a](https://github.com/benletchford/ppc-rs/commit/c2ed01aab2f763c8230030f680dd2270771b3a28))
+
 ## [0.9.3](https://github.com/benletchford/ppc-rs/compare/ppc-v0.9.2...ppc-v0.9.3) (2026-12-14)
 
 
